@@ -202,13 +202,17 @@ class FakeAgy:
         self.review_result = review_result
         self.dev_calls = 0
         self.review_calls = 0
+        self.dev_models_seen: List[Any] = []
+        self.review_models_seen: List[Any] = []
 
     def run_dev(self, prompt, cwd, model, timeout_seconds=1200):
         self.dev_calls += 1
+        self.dev_models_seen.append(model)
         return self.dev_result
 
     def run_review(self, prompt, cwd, model, timeout_seconds=480):
         self.review_calls += 1
+        self.review_models_seen.append(model)
         return self.review_result
 
 
@@ -467,6 +471,79 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(wt.pulled, [])
             self.assertEqual(wt.reset_to, [])
             self.assertEqual(wt.head_sha, "old111")
+
+    def test_model_fallback_noted_in_review_summary_pr_body_and_commit_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":[],"high_risk_paths":[".github/workflows/*"],'
+                '"models":{"dev":["gemini-4-neon-high","gemini-4-carbon-high"],'
+                '"review":["claude-opus-5-5-high","claude-sonnet-5-5-high"]}}'
+            )
+            gh = FakeGitHub(issues=[{
+                "number": 11,
+                "title": "Model fallback test",
+                "body": "Test fallback observability",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/11",
+                "comments": [],
+            }])
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    model_used="gemini-4-carbon-high",
+                    attempted_models=["gemini-4-neon-high", "gemini-4-carbon-high"],
+                    fallback_from="gemini-4-neon-high",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "feat: fallback test (#11)",
+                        "pr_body": "Implemented with fallback.",
+                        "summary": "Done",
+                    },
+                ),
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    model_used="claude-sonnet-5-5-high",
+                    attempted_models=["claude-opus-5-5-high", "claude-sonnet-5-5-high"],
+                    fallback_from="claude-opus-5-5-high",
+                    structured_output={
+                        "verdict": "approve",
+                        "summary": "LGTM from fallback reviewer.",
+                        "blocking_issues": [],
+                        "nits": [],
+                    },
+                ),
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json", chain_review=True)
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_models_seen, [["gemini-4-neon-high", "gemini-4-carbon-high"]])
+            self.assertEqual(agy.review_models_seen, [["claude-opus-5-5-high", "claude-sonnet-5-5-high"]])
+
+            # Dev PR body and local QA status note dev fallback
+            self.assertIn("`agy --agent ci-dev --model gemini-4-carbon-high` (fallback from `gemini-4-neon-high`)", gh.prs[0]["body"])
+            qa_statuses = [desc for _, ctx, st, desc in gh.statuses if ctx == STATUS_LOCAL_QA and st == "success"]
+            self.assertTrue(any("gemini-4-carbon-high" in d for d in qa_statuses))
+
+            # Review summary and code-review status note review fallback
+            self.assertEqual(len(gh.reviews), 1)
+            self.assertIn("`claude-sonnet-5-5-high` (fallback from `claude-opus-5-5-high`)", gh.reviews[0]["body"])
+            rev_statuses = [desc for _, ctx, st, desc in gh.statuses if ctx == STATUS_CODE_REVIEW and st == "success"]
+            self.assertEqual(len(rev_statuses), 1)
+            self.assertIn("claude-sonnet-5-5-high", rev_statuses[0])
+            self.assertIn("fallback from claude-opus-5-5-high", rev_statuses[0])
+
+            # Returned event records model_used and fallback_from
+            self.assertEqual(res["events"][0]["model_used"], "gemini-4-carbon-high")
+            self.assertEqual(res["events"][0]["fallback_from"], "gemini-4-neon-high")
+            chained = res["events"][0]["chained_review_events"]
+            reviewed_ev = [e for e in chained if e.get("action") == "reviewed"][0]
+            self.assertEqual(reviewed_ev["model_used"], "claude-sonnet-5-5-high")
+            self.assertEqual(reviewed_ev["fallback_from"], "claude-opus-5-5-high")
 
 
 if __name__ == "__main__":
