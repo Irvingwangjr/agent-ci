@@ -5,14 +5,16 @@
 set -euo pipefail
 
 INTERVAL=60
+WORKERS=3
 INSTALL_DAEMON=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --interval) INTERVAL="$2"; shift 2 ;;
+    --workers) WORKERS="$2"; shift 2 ;;
     --no-daemon) INSTALL_DAEMON=0; shift ;;
     -h|--help)
-      echo "Usage: $0 [--interval 60] [--no-daemon]"
+      echo "Usage: $0 [--interval 60] [--workers 3] [--no-daemon]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
@@ -58,6 +60,8 @@ if [[ "$INSTALL_DAEMON" -eq 1 ]]; then
     <string>/usr/bin/python3</string>
     <string>$REPO_DIR/scripts/agent-ci</string>
     <string>run-once</string>
+    <string>--workers</string>
+    <string>$WORKERS</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

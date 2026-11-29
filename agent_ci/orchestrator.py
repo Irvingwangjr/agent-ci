@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
 import json
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .agy_runner import AgyRunner
 from .config import (
@@ -322,6 +324,7 @@ class Orchestrator:
         state_file: Path = DEFAULT_STATE_FILE,
         dry_run: bool = False,
         chain_review: bool = True,
+        max_workers: int = 3,
     ) -> None:
         self.gh = gh or GitHubClient()
         self.agy = agy or AgyRunner()
@@ -329,14 +332,33 @@ class Orchestrator:
         self.state_file = state_file
         self.dry_run = dry_run
         self.chain_review = chain_review
+        self.max_workers = max(1, int(max_workers))
+        self._state_lock = threading.Lock()
+        self._xcode_lock = threading.Lock()
+
+    def _run_stack_checks(self, cfg: RepoConfig, cwd: Path, commands: Optional[List[str]] = None) -> Tuple[bool, str]:
+        cmds = cfg.local_checks if commands is None else commands
+        if cfg.stack == "ios":
+            with self._xcode_lock:
+                return run_local_checks(cmds, cwd, timeout_seconds=cfg.local_check_timeout_seconds)
+        return run_local_checks(cmds, cwd, timeout_seconds=cfg.local_check_timeout_seconds)
+
+    def _save_state_locked(self, state: Dict[str, Any]) -> None:
+        with self._state_lock:
+            save_json(self.state_file, state)
 
     def run_once(self, watched_repos: List[WatchedRepo], repo_filter: Optional[str] = None) -> Dict[str, Any]:
         state = load_json(self.state_file, {})
         summary: Dict[str, Any] = {
             "timestamp": int(time.time()),
             "dry_run": self.dry_run,
+            "workers": self.max_workers,
             "events": [],
         }
+
+        pr_tasks: List[Tuple[WatchedRepo, RepoConfig, Dict[str, Any]]] = []
+        issue_tasks: List[Tuple[WatchedRepo, RepoConfig, Dict[str, Any], set]] = []
+        active_repos: List[Tuple[WatchedRepo, RepoConfig]] = []
 
         for entry in watched_repos:
             if not entry.enabled:
@@ -352,54 +374,116 @@ class Orchestrator:
                 continue
 
             cfg = entry.load_repo_config()
-            events = self._process_repo(entry, cfg, state)
-            summary["events"].extend(events)
+            active_repos.append((entry, cfg))
+
+            cd_event = self.sync_local_main(entry, cfg)
+            if cd_event:
+                summary["events"].append(cd_event)
+
+            try:
+                prs = self.gh.list_open_prs(entry.repo)
+            except Exception as exc:
+                summary["events"].append({"repo": entry.repo, "action": "poll_prs_error", "error": str(exc)})
+                continue
+
+            linked_issues = set()
+            for pr in prs:
+                for ref in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
+                    linked_issues.add(ref["number"])
+                pr_tasks.append((entry, cfg, pr))
+
+            try:
+                issues = self.gh.list_open_issues(entry.repo)
+            except Exception as exc:
+                summary["events"].append({"repo": entry.repo, "action": "poll_issues_error", "error": str(exc)})
+                continue
+
+            queued_for_repo = 0
+            for issue in issues:
+                if self._is_issue_eligible(entry.repo, cfg, issue, linked_issues, state):
+                    issue_tasks.append((entry, cfg, issue, linked_issues))
+                    queued_for_repo += 1
+                    if queued_for_repo >= self.max_workers:
+                        break
+
+        # Cap new issues per tick so each tick stays responsive and refreshes GitHub state
+        selected_issues = issue_tasks[: self.max_workers]
+
+        work_fns: List[Tuple[str, Callable[[], List[Dict[str, Any]]]]] = []
+        for entry, cfg, pr in pr_tasks:
+            work_fns.append((
+                f"{entry.repo}#PR{pr['number']}",
+                lambda e=entry, c=cfg, p=pr: self._process_pr(e, c, p, state),
+            ))
+        for entry, cfg, issue, linked in selected_issues:
+            def _run_issue(e=entry, c=cfg, iss=issue, lnk=linked) -> List[Dict[str, Any]]:
+                ev = self._maybe_process_issue(e, c, iss, lnk, state)
+                return [ev] if ev else []
+            work_fns.append((f"{entry.repo}#{issue['number']}", _run_issue))
+
+        merged_repos: set = set()
+        if self.max_workers > 1 and len(work_fns) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                future_map = {pool.submit(fn): label for label, fn in work_fns}
+                for fut in concurrent.futures.as_completed(future_map):
+                    label = future_map[fut]
+                    try:
+                        evs = fut.result()
+                        summary["events"].extend(evs)
+                        for ev in evs:
+                            if ev.get("action") == "auto_merge" and ev.get("repo"):
+                                merged_repos.add(ev["repo"])
+                    except Exception as exc:
+                        summary["events"].append({"task": label, "action": "worker_error", "error": str(exc)})
+        else:
+            for label, fn in work_fns:
+                try:
+                    evs = fn()
+                    summary["events"].extend(evs)
+                    for ev in evs:
+                        if ev.get("action") == "auto_merge" and ev.get("repo"):
+                            merged_repos.add(ev["repo"])
+                except Exception as exc:
+                    summary["events"].append({"task": label, "action": "worker_error", "error": str(exc)})
+
+        for entry, cfg in active_repos:
+            if entry.repo in merged_repos:
+                post_merge_cd = self.sync_local_main(entry, cfg)
+                if post_merge_cd:
+                    summary["events"].append(post_merge_cd)
 
         if not self.dry_run:
-            state["last_run"] = summary["timestamp"]
-            save_json(self.state_file, state)
+            with self._state_lock:
+                state["last_run"] = summary["timestamp"]
+                save_json(self.state_file, state)
 
         return summary
 
-    def _process_repo(
+    def _is_issue_eligible(
         self,
-        entry: WatchedRepo,
+        repo: str,
         cfg: RepoConfig,
+        issue: Dict[str, Any],
+        linked_issues: set,
         state: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
-        events: List[Dict[str, Any]] = []
-        repo = entry.repo
-
-        cd_event = self.sync_local_main(entry, cfg)
-        if cd_event:
-            events.append(cd_event)
-
-        prs = self.gh.list_open_prs(repo)
-
-        linked_issues = set()
-        merged_any = False
-        for pr in prs:
-            for ref in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
-                linked_issues.add(ref["number"])
-            pr_events = self._process_pr(entry, cfg, pr, state)
-            if any(ev.get("action") == "auto_merge" for ev in pr_events):
-                merged_any = True
-            events.extend(pr_events)
-
-        if merged_any:
-            post_merge_cd = self.sync_local_main(entry, cfg)
-            if post_merge_cd:
-                events.append(post_merge_cd)
-
-        issues = self.gh.list_open_issues(repo)
-        for issue in issues:
-            issue_event = self._maybe_process_issue(entry, cfg, issue, linked_issues, state)
-            if issue_event:
-                events.append(issue_event)
-                # Process at most 1 new issue per repo per tick to stay responsive
-                break
-
-        return events
+    ) -> bool:
+        author = ((issue.get("author") or {}).get("login") or "")
+        if author not in cfg.allowed_actors:
+            return False
+        labels = {l["name"] for l in (issue.get("labels") or [])}
+        if not (labels & set(MANAGED_LABELS)):
+            return False
+        if LABEL_IN_PROGRESS in labels or LABEL_NEEDS_HUMAN in labels:
+            return False
+        issue_num = issue["number"]
+        if issue_num in linked_issues:
+            return False
+        issue_key = f"{repo}#{issue_num}"
+        with self._state_lock:
+            prev = (state.get("dispatched_issues") or {}).get(issue_key)
+        if prev and (time.time() - prev.get("ts", 0)) < 300:
+            return False
+        return True
 
     def sync_local_main(
         self,
@@ -526,8 +610,10 @@ class Orchestrator:
 
         # 1. Deterministic High-Risk Gate
         risk_key = f"{repo}#PR{pr_num}"
-        risk_state_map = state.setdefault("risk_checked_sha", {})
-        if risk_state_map.get(risk_key) != head_sha or checks.risk_state == "MISSING":
+        with self._state_lock:
+            risk_state_map = state.setdefault("risk_checked_sha", {})
+            risk_checked = risk_state_map.get(risk_key)
+        if risk_checked != head_sha or checks.risk_state == "MISSING":
             if not self.dry_run:
                 if high_risk_hits:
                     self.gh.set_commit_status(
@@ -549,7 +635,8 @@ class Orchestrator:
                         checks.pending.remove(STATUS_RISK_GATE)
                     if STATUS_RISK_GATE in checks.failed:
                         checks.failed.remove(STATUS_RISK_GATE)
-                risk_state_map[risk_key] = head_sha
+                with self._state_lock:
+                    state.setdefault("risk_checked_sha", {})[risk_key] = head_sha
             if high_risk_hits and LABEL_AUTO_MERGE in labels:
                 events.append({
                     "repo": repo,
@@ -574,9 +661,10 @@ class Orchestrator:
 
         # Even if high-risk (needs-human), we STILL want to run read-only Auto Code Review once
         # so the human reviewer gets an AI review summary alongside the risk warning!
-        reviewed_map = state.setdefault("reviewed_sha", {})
+        with self._state_lock:
+            reviewed_sha = (state.get("reviewed_sha") or {}).get(risk_key)
         needs_review = (
-            reviewed_map.get(risk_key) != head_sha
+            reviewed_sha != head_sha
             and checks.review_state not in {"SUCCESS", "FAILURE"}
         )
         if needs_review:
@@ -742,7 +830,8 @@ class Orchestrator:
         )
 
         self.gh.create_pr_review(repo, pr_num, head_sha, review_body, inline_comments)
-        state.setdefault("reviewed_sha", {})[pr_key] = head_sha
+        with self._state_lock:
+            state.setdefault("reviewed_sha", {})[pr_key] = head_sha
 
         if verdict == "approve":
             self.gh.set_commit_status(
@@ -799,7 +888,8 @@ class Orchestrator:
             ).encode("utf-8")
         ).hexdigest()[:12]
 
-        fix_meta = state.setdefault("pr_fix_rounds", {}).get(pr_key, {"rounds": 0, "last_sig": ""})
+        with self._state_lock:
+            fix_meta = state.setdefault("pr_fix_rounds", {}).get(pr_key, {"rounds": 0, "last_sig": ""})
         if fix_meta.get("last_sig") == sig:
             return None
 
@@ -811,7 +901,8 @@ class Orchestrator:
                     repo, pr_num,
                     f"🛑 Exceeded max automated fix rounds ({cfg.max_rounds}). Added `{LABEL_NEEDS_HUMAN}`.",
                 )
-                state["pr_fix_rounds"][pr_key] = {"rounds": next_round, "last_sig": sig, "ts": int(time.time())}
+                with self._state_lock:
+                    state.setdefault("pr_fix_rounds", {})[pr_key] = {"rounds": next_round, "last_sig": sig, "ts": int(time.time())}
             return {"repo": repo, "pr": pr_num, "action": "fix_escalated_max_rounds"}
 
         if self.dry_run:
@@ -829,7 +920,8 @@ class Orchestrator:
         ) else ""
 
         prompt = build_fix_prompt(repo, pr, unresolved, failed_checks, failed_logs, next_round, cfg)
-        state["pr_fix_rounds"][pr_key] = {"rounds": next_round, "last_sig": sig, "ts": int(time.time())}
+        with self._state_lock:
+            state.setdefault("pr_fix_rounds", {})[pr_key] = {"rounds": next_round, "last_sig": sig, "ts": int(time.time())}
 
         with self.worktrees.checkout_existing_branch(entry.local_path, repo, head_branch) as wt:
             before_sha = self.worktrees.get_head_sha(wt)
@@ -848,9 +940,7 @@ class Orchestrator:
                 )
                 return {"repo": repo, "pr": pr_num, "action": "fix_not_ready", "reason": reason}
 
-            checks_ok, checks_log = run_local_checks(
-                cfg.local_checks, wt, timeout_seconds=cfg.local_check_timeout_seconds
-            )
+            checks_ok, checks_log = self._run_stack_checks(cfg, wt)
             if not checks_ok:
                 self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
                 self.gh.comment_pr(
@@ -944,8 +1034,9 @@ class Orchestrator:
             }
 
         # Claim issue immediately
-        dispatched[issue_key] = {"ts": int(time.time()), "title": issue["title"]}
-        save_json(self.state_file, state)
+        with self._state_lock:
+            dispatched[issue_key] = {"ts": int(time.time()), "title": issue["title"]}
+            save_json(self.state_file, state)
         self.gh.add_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
         self.gh.comment_issue(
             repo,
@@ -1091,8 +1182,9 @@ class Orchestrator:
 
         except TransientGitNetworkError as exc:
             # Transient git/proxy failure: never tag needs-human; release lock for next tick auto-retry
-            dispatched.pop(issue_key, None)
-            save_json(self.state_file, state)
+            with self._state_lock:
+                dispatched.pop(issue_key, None)
+                save_json(self.state_file, state)
             self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
             return {"repo": repo, "issue": issue_num, "action": "issue_transient_network_retry", "error": str(exc)}
         except Exception as exc:

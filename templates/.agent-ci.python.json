@@ -14,8 +14,8 @@
     ".agent-ci.json"
   ],
   "models": {
-    "dev": "gemini-4-neon-high",
-    "review": "claude-opus-5-5-high"
+    "dev": "gemini-4-neon-medium",
+    "review": "claude-sonnet-5-5-medium"
   },
   "max_rounds": 3,
   "timeouts": {

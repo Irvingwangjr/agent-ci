@@ -875,5 +875,50 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(res["events"][0]["action"], "auto_merge")
 
 
+    def test_parallel_workers_process_multiple_issues_concurrently(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[],"high_risk_paths":[]}')
+            issues = [
+                {
+                    "number": n,
+                    "title": f"Task {n}",
+                    "body": f"Implement {n}",
+                    "author": {"login": "Irvingwangjr"},
+                    "labels": [{"name": LABEL_AUTO_MERGE}],
+                    "url": f"https://github.com/Irvingwangjr/demo/issues/{n}",
+                    "comments": [],
+                }
+                for n in (1, 2, 3)
+            ]
+            gh = FakeGitHub(issues=issues)
+            barrier = threading.Barrier(3, timeout=3.0)
+            reached = []
+
+            class ConcurrentAgy(FakeAgy):
+                def run_dev(self, prompt, cwd, model, timeout_seconds=1200):
+                    reached.append(threading.current_thread().name)
+                    barrier.wait()
+                    return AgyExecutionResult(
+                        ok=True,
+                        status="SUCCESS",
+                        structured_output={"ready": True, "pr_title": "feat: parallel", "pr_body": "ok", "summary": "ok"},
+                    )
+
+            orch = Orchestrator(
+                gh=gh,
+                agy=ConcurrentAgy(),
+                worktrees=FakeWorktreeManager(repo_dir),
+                state_file=repo_dir / "state.json",
+                chain_review=False,
+                max_workers=3,
+            )
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            self.assertEqual(len(reached), 3)
+            self.assertEqual(len(gh.created_prs), 3)
+            self.assertEqual(res["workers"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

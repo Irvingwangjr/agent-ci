@@ -7,9 +7,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Dict, Iterator, Optional
 
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agent-ci-worktrees"
 
@@ -67,13 +68,25 @@ class WorktreeManager:
 
     def __init__(self, root: Path = DEFAULT_WORKTREE_ROOT) -> None:
         self.root = root
+        self._meta_lock = threading.Lock()
+        self._repo_locks: Dict[Path, threading.Lock] = {}
+
+    def _repo_lock(self, repo_path: Path) -> threading.Lock:
+        resolved = repo_path.resolve()
+        with self._meta_lock:
+            lock = self._repo_locks.get(resolved)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_locks[resolved] = lock
+            return lock
 
     def _cleanup(self, repo_path: Path, wt_path: Path) -> None:
-        if wt_path.exists():
-            run_git(["worktree", "remove", "--force", str(wt_path)], cwd=repo_path, check=False)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-        run_git(["worktree", "prune"], cwd=repo_path, check=False)
+        with self._repo_lock(repo_path):
+            if wt_path.exists():
+                run_git(["worktree", "remove", "--force", str(wt_path)], cwd=repo_path, check=False)
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+            run_git(["worktree", "prune"], cwd=repo_path, check=False)
 
     @contextlib.contextmanager
     def checkout_new_branch(
@@ -87,13 +100,14 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path, retry_network=True)
-        # Reset local branch if a stale failed attempt left it behind
-        run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
-        run_git(
-            ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{base_branch}"],
-            cwd=repo_path,
-        )
+        with self._repo_lock(repo_path):
+            run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path, retry_network=True)
+            # Reset local branch if a stale failed attempt left it behind
+            run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
+            run_git(
+                ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{base_branch}"],
+                cwd=repo_path,
+            )
         try:
             yield wt_path
         finally:
@@ -110,12 +124,13 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-fix-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path, retry_network=True)
-        run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
-        run_git(
-            ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{branch_name}"],
-            cwd=repo_path,
-        )
+        with self._repo_lock(repo_path):
+            run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path, retry_network=True)
+            run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
+            run_git(
+                ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{branch_name}"],
+                cwd=repo_path,
+            )
         try:
             yield wt_path
         finally:
@@ -133,9 +148,10 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-review-{commit_sha[:10]}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False, retry_network=True)
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False, retry_network=True)
-        run_git(["worktree", "add", "--detach", str(wt_path), commit_sha], cwd=repo_path)
+        with self._repo_lock(repo_path):
+            run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False, retry_network=True)
+            run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False, retry_network=True)
+            run_git(["worktree", "add", "--detach", str(wt_path), commit_sha], cwd=repo_path)
         try:
             yield wt_path
         finally:

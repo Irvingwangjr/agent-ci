@@ -34,10 +34,11 @@ DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "agent-ci"
 DEFAULT_REPOS_FILE = DEFAULT_CONFIG_DIR / "repos.json"
 DEFAULT_STATE_FILE = DEFAULT_STATE_DIR / "state.json"
 DEFAULT_LOCK_FILE = DEFAULT_STATE_DIR / "worker.lock"
+DEFAULT_XCODE_LOCK_FILE = DEFAULT_STATE_DIR / "xcode.lock"
 DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
 
-DEFAULT_DEV_MODEL = "gemini-4-neon-high"
-DEFAULT_REVIEW_MODEL = "claude-opus-5-5-high"
+DEFAULT_DEV_MODEL = "gemini-4-neon-medium"
+DEFAULT_REVIEW_MODEL = "claude-sonnet-5-5-medium"
 
 DEFAULT_HIGH_RISK_PATHS = [
     ".github/workflows/*",
