@@ -58,6 +58,7 @@ class RepoConfig:
     stack: str = "generic"
     default_branch: str = "main"
     allowed_actors: Set[str] = field(default_factory=lambda: {"Irvingwangjr"})
+    trusted_bots: Set[str] = field(default_factory=set)
     local_checks: List[str] = field(default_factory=list)
     required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW])
     high_risk_paths: List[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATHS))
@@ -77,11 +78,22 @@ class RepoConfig:
         timeouts = data.get("timeouts") or {}
         cd = data.get("cd") or {}
         actors = data.get("allowed_actors")
-        allowed_set = set(actors) if actors else {"Irvingwangjr"}
+        allowed_set = (
+            {a for a in actors if isinstance(a, str) and a.strip()}
+            if isinstance(actors, (list, set, tuple))
+            else set()
+        ) or {"Irvingwangjr"}
+        raw_bots = data.get("trusted_bots")
+        trusted_bots = (
+            {b for b in raw_bots if isinstance(b, str) and b.strip()}
+            if isinstance(raw_bots, (list, set, tuple))
+            else set()
+        )
         return cls(
             stack=str(data.get("stack", "generic")),
             default_branch=str(data.get("default_branch", "main")),
             allowed_actors=allowed_set,
+            trusted_bots=trusted_bots,
             local_checks=list(data.get("local_checks") or []),
             required_ci_checks=list(data.get("required_ci_checks") or [STATUS_CODE_REVIEW]),
             high_risk_paths=list(
