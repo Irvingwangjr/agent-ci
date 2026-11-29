@@ -9,9 +9,23 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import SCHEMAS_DIR
+from .config import normalize_model_list
+
+QUOTA_CAPACITY_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"(?<![a-z0-9])quota(?![a-z0-9])|"
+    r"(?<![a-z0-9])rate[\s_-]*limit(?:ed|ing|s)?(?![a-z0-9])|"
+    r"(?<![a-z0-9])too\s+many\s+requests(?![a-z0-9])|"
+    r"(?<![a-z0-9])resource[\s_-]*exhausted(?![a-z0-9])|"
+    r"(?<![a-z0-9])capacity(?![a-z0-9])|"
+    r"(?<![a-z0-9])overloaded(?![a-z0-9])|"
+    r"(?<![a-z0-9])exhausted(?![a-z0-9])|"
+    r"(?<![\w#/])429(?![\w])"
+    r")"
+)
 
 
 @dataclass
@@ -25,6 +39,24 @@ class AgyExecutionResult:
     usage: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
     stderr: str = ""
+    model_used: str = ""
+    attempted_models: List[str] = field(default_factory=list)
+    fallback_from: str = ""
+
+    @property
+    def used_fallback(self) -> bool:
+        return bool(self.fallback_from and self.fallback_from != self.model_used)
+
+
+def is_quota_or_capacity_error(result: AgyExecutionResult) -> bool:
+    """Return True only when a failed AgyExecutionResult indicates quota, rate-limit, or capacity exhaustion."""
+    if result.ok:
+        return False
+    fields = [result.status, result.error, result.stderr]
+    if result.status.upper() != "SUCCESS":
+        fields.append(result.raw_response)
+    combined = "\n".join(f for f in fields if f)
+    return bool(QUOTA_CAPACITY_ERROR_RE.search(combined))
 
 
 def resolve_agy_binary(explicit: Optional[str] = None) -> str:
@@ -184,7 +216,7 @@ class AgyRunner:
             cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
         return cmd
 
-    def run(
+    def _run_single(
         self,
         prompt: str,
         cwd: Path,
@@ -211,11 +243,23 @@ class AgyRunner:
                 timeout=timeout_seconds + 60,
             )
         except subprocess.TimeoutExpired as exc:
+            raw_out = ""
+            if isinstance(exc.output, str):
+                raw_out = exc.output[:2000]
+            elif isinstance(exc.output, bytes):
+                raw_out = exc.output.decode("utf-8", errors="replace")[:2000]
+            stderr_text = ""
+            if isinstance(exc.stderr, str):
+                stderr_text = exc.stderr
+            elif isinstance(exc.stderr, bytes):
+                stderr_text = exc.stderr.decode("utf-8", errors="replace")
             return AgyExecutionResult(
                 ok=False,
                 status="TIMEOUT",
+                raw_response=raw_out,
                 error=f"agy timed out after {timeout_seconds}s",
-                stderr=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
+                stderr=stderr_text,
+                model_used=model,
             )
 
         if proc.returncode != 0 and not proc.stdout.strip():
@@ -224,6 +268,7 @@ class AgyRunner:
                 status="ERROR",
                 error=f"agy exited with code {proc.returncode}: {proc.stderr.strip()[:500]}",
                 stderr=proc.stderr,
+                model_used=model,
             )
 
         try:
@@ -235,6 +280,7 @@ class AgyRunner:
                 raw_response=proc.stdout[:2000],
                 error=f"Failed to parse agy JSON output: {exc}",
                 stderr=proc.stderr,
+                model_used=model,
             )
 
         status = str(envelope.get("status") or ("SUCCESS" if proc.returncode == 0 else "ERROR"))
@@ -259,13 +305,63 @@ class AgyRunner:
             usage=dict(envelope.get("usage") or {}),
             error=err,
             stderr=proc.stderr,
+            model_used=model,
         )
+
+    def run(
+        self,
+        prompt: str,
+        cwd: Path,
+        agent_name: str,
+        model: Union[str, Sequence[str]],
+        schema_path: Path,
+        timeout_seconds: int = 900,
+        readonly: bool = False,
+    ) -> AgyExecutionResult:
+        models = normalize_model_list(model, field_name="model")
+        attempted: List[str] = []
+        last_result: Optional[AgyExecutionResult] = None
+
+        for idx, candidate in enumerate(models):
+            attempted.append(candidate)
+            result = self._run_single(
+                prompt=prompt,
+                cwd=cwd,
+                agent_name=agent_name,
+                model=candidate,
+                schema_path=schema_path,
+                timeout_seconds=timeout_seconds,
+                readonly=readonly,
+            )
+            result.model_used = candidate
+            result.attempted_models = list(attempted)
+            if idx > 0:
+                result.fallback_from = models[0]
+            last_result = result
+
+            if result.ok:
+                return result
+
+            if not is_quota_or_capacity_error(result):
+                return result
+
+            if idx == len(models) - 1:
+                if len(models) > 1:
+                    result.error = (
+                        f"All models in fallback chain exhausted ({', '.join(attempted)}). "
+                        f"Last error ({candidate}): {result.error}"
+                    )
+                return result
+
+        # Unreachable because models is guaranteed non-empty
+        assert last_result is not None
+        return last_result
 
     def run_dev(
         self,
         prompt: str,
         cwd: Path,
-        model: str,
+        model: Union[str, Sequence[str]],
         timeout_seconds: int = 1200,
     ) -> AgyExecutionResult:
         return self.run(
@@ -282,7 +378,7 @@ class AgyRunner:
         self,
         prompt: str,
         cwd: Path,
-        model: str,
+        model: Union[str, Sequence[str]],
         timeout_seconds: int = 480,
     ) -> AgyExecutionResult:
         return self.run(
