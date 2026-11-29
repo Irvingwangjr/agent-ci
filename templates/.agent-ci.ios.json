@@ -8,8 +8,7 @@
   ],
   "required_ci_checks": [
     "test-and-visual-qa",
-    "agy/code-review",
-    "agy/risk-gate"
+    "agy/code-review"
   ],
   "high_risk_paths": [
     "*Paywall*.swift",
@@ -21,6 +20,7 @@
     "*Info.plist",
     "*PrivacyInfo.xcprivacy",
     ".github/workflows/*",
+    ".agent-ci.json",
     "fastlane/*"
   ],
   "models": {

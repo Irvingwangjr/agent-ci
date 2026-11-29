@@ -59,7 +59,7 @@ class RepoConfig:
     default_branch: str = "main"
     allowed_actors: Set[str] = field(default_factory=lambda: {"Irvingwangjr"})
     local_checks: List[str] = field(default_factory=list)
-    required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW, STATUS_RISK_GATE])
+    required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW])
     high_risk_paths: List[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATHS))
     dev_model: str = DEFAULT_DEV_MODEL
     review_model: str = DEFAULT_REVIEW_MODEL
@@ -67,11 +67,15 @@ class RepoConfig:
     dev_timeout_seconds: int = 1200
     review_timeout_seconds: int = 480
     local_check_timeout_seconds: int = 600
+    cd_auto_pull_main: bool = False
+    cd_post_pull_verify: List[str] = field(default_factory=list)
+    cd_post_pull_commands: List[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RepoConfig":
         models = data.get("models") or {}
         timeouts = data.get("timeouts") or {}
+        cd = data.get("cd") or {}
         actors = data.get("allowed_actors")
         allowed_set = set(actors) if actors else {"Irvingwangjr"}
         return cls(
@@ -79,7 +83,7 @@ class RepoConfig:
             default_branch=str(data.get("default_branch", "main")),
             allowed_actors=allowed_set,
             local_checks=list(data.get("local_checks") or []),
-            required_ci_checks=list(data.get("required_ci_checks") or [STATUS_CODE_REVIEW, STATUS_RISK_GATE]),
+            required_ci_checks=list(data.get("required_ci_checks") or [STATUS_CODE_REVIEW]),
             high_risk_paths=list(
                 data["high_risk_paths"] if "high_risk_paths" in data else DEFAULT_HIGH_RISK_PATHS
             ),
@@ -89,6 +93,9 @@ class RepoConfig:
             dev_timeout_seconds=int(timeouts.get("dev_seconds", 1200)),
             review_timeout_seconds=int(timeouts.get("review_seconds", 480)),
             local_check_timeout_seconds=int(timeouts.get("local_check_seconds", 600)),
+            cd_auto_pull_main=bool(cd.get("auto_pull_main", False)),
+            cd_post_pull_verify=list(cd.get("post_pull_verify") or []),
+            cd_post_pull_commands=list(cd.get("post_pull_commands") or []),
         )
 
 

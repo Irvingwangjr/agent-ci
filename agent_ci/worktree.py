@@ -54,7 +54,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", base_branch], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path)
         # Reset local branch if a stale failed attempt left it behind
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
@@ -77,7 +77,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-fix-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", branch_name], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path)
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
             ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{branch_name}"],
@@ -100,8 +100,8 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-review-{commit_sha[:10]}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", head_branch], cwd=repo_path, check=False)
-        run_git(["fetch", "origin", commit_sha], cwd=repo_path, check=False)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False)
         run_git(["worktree", "add", "--detach", str(wt_path), commit_sha], cwd=repo_path)
         try:
             yield wt_path
@@ -124,12 +124,37 @@ class WorktreeManager:
 
     @staticmethod
     def push_branch(wt_path: Path, branch_name: str, force_with_lease: bool = False) -> None:
-        args = ["push", "-u", "origin", branch_name]
+        args = ["-c", "http.version=HTTP/1.1", "push", "-u", "origin", branch_name]
         if force_with_lease:
-            args.insert(1, "--force-with-lease")
+            args.insert(3, "--force-with-lease")
         run_git(args, cwd=wt_path)
 
     @staticmethod
     def get_changed_files(wt_path: Path, base_ref: str) -> list[str]:
         proc = run_git(["diff", "--name-only", f"{base_ref}...HEAD"], cwd=wt_path)
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    @staticmethod
+    def get_current_branch(repo_path: Path) -> str:
+        return run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_path).stdout.strip()
+
+    @staticmethod
+    def fetch_branch(repo_path: Path, branch: str) -> None:
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch], cwd=repo_path)
+
+    @staticmethod
+    def get_ref_sha(repo_path: Path, ref: str) -> str:
+        return run_git(["rev-parse", ref], cwd=repo_path).stdout.strip()
+
+    @staticmethod
+    def fast_forward_to_sha(repo_path: Path, commit_sha: str) -> bool:
+        proc = run_git(
+            ["merge", "--ff-only", commit_sha],
+            cwd=repo_path,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    @staticmethod
+    def hard_reset(repo_path: Path, commit_sha: str) -> None:
+        run_git(["reset", "--hard", commit_sha], cwd=repo_path)

@@ -33,12 +33,25 @@ index 1111111..2222222 100644
 
 
 class FakeWorktreeManager:
-    def __init__(self, tmp_dir: Path, head_sha: str = "abc123456789", dirty: bool = False):
+    def __init__(
+        self,
+        tmp_dir: Path,
+        head_sha: str = "abc123456789",
+        dirty: bool = False,
+        current_branch: str = "main",
+        remote_sha: Optional[str] = None,
+        ff_ok: bool = True,
+    ):
         self.tmp_dir = tmp_dir
         self.head_sha = head_sha
         self.dirty = dirty
+        self.current_branch = current_branch
+        self.remote_sha = remote_sha if remote_sha is not None else head_sha
+        self.ff_ok = ff_ok
         self.pushed: List[str] = []
         self.changed_files: List[str] = ["app.py"]
+        self.reset_to: List[str] = []
+        self.pulled: List[str] = []
 
     @contextlib.contextmanager
     def checkout_new_branch(self, repo_path, repo_slug, branch_name, base_branch="main"):
@@ -66,6 +79,28 @@ class FakeWorktreeManager:
 
     def get_changed_files(self, wt_path: Path, base_ref: str) -> List[str]:
         return list(self.changed_files)
+
+    def get_current_branch(self, repo_path: Path) -> str:
+        return self.current_branch
+
+    def fetch_branch(self, repo_path: Path, branch: str) -> None:
+        return None
+
+    def get_ref_sha(self, repo_path: Path, ref: str) -> str:
+        if ref == "HEAD":
+            return self.head_sha
+        return self.remote_sha
+
+    def fast_forward_to_sha(self, repo_path: Path, commit_sha: str) -> bool:
+        if not self.ff_ok:
+            return False
+        self.pulled.append(commit_sha)
+        self.head_sha = commit_sha
+        return True
+
+    def hard_reset(self, repo_path: Path, commit_sha: str) -> None:
+        self.reset_to.append(commit_sha)
+        self.head_sha = commit_sha
 
 
 class FakeGitHub:
@@ -205,6 +240,22 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("Out of diff", body)
         self.assertIn("<details>", body)
         self.assertIn("Rename a/b to lhs/rhs", body)
+
+    def test_format_review_submission_fails_closed_and_formats_dict_nits(self):
+        verdict, body, _ = format_review_submission(
+            review_output={
+                "summary": "Missing verdict.",
+                "blocking_issues": [],
+                "nits": [{"path": "README.md", "line": 10, "title": "Docs", "fix": "Add example."}],
+            },
+            head_sha="deadbeef123",
+            round_num=1,
+            max_rounds=3,
+            model="claude-opus-5-5-high",
+            diff_text=SAMPLE_DIFF,
+        )
+        self.assertEqual(verdict, "request_changes")
+        self.assertIn("`README.md:10` **Docs**: Add example.", body)
 
     def test_stranger_issue_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,6 +415,58 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(gh.merged_prs, [(10, "sha1010")])
             self.assertIn((10, LABEL_IN_PROGRESS), gh.issue_labels_removed)
             self.assertEqual(res["events"][0]["action"], "auto_merge")
+
+    def test_cd_auto_pull_updates_when_clean_and_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            marker = repo_dir / "post_ran.txt"
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"cd":{"auto_pull_main":true,"post_pull_verify":["python3 -c \\"exit(0)\\""],"post_pull_commands":["python3 -c \\"open(\'post_ran.txt\', \'w\').write(\'ok\')\\""]}}'
+            )
+            wt = FakeWorktreeManager(repo_dir, head_sha="old111", remote_sha="new222", dirty=False, current_branch="main")
+            orch = Orchestrator(gh=FakeGitHub(), agy=FakeAgy(), worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/agent-ci", repo_dir)])
+
+            self.assertEqual(res["events"][0]["action"], "cd_updated")
+            self.assertEqual(res["events"][0]["old_sha"], "old111")
+            self.assertEqual(res["events"][0]["new_sha"], "new222")
+            self.assertTrue(res["events"][0]["post_commands_ok"])
+            self.assertTrue(marker.exists())
+            self.assertEqual(wt.reset_to, [])
+
+    def test_cd_skips_dirty_or_non_main_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"cd":{"auto_pull_main":true}}')
+
+            # Dirty working tree -> skip
+            wt_dirty = FakeWorktreeManager(repo_dir, head_sha="old111", remote_sha="new222", dirty=True, current_branch="main")
+            orch_dirty = Orchestrator(gh=FakeGitHub(), agy=FakeAgy(), worktrees=wt_dirty, state_file=repo_dir / "state.json")
+            res_dirty = orch_dirty.run_once([WatchedRepo("Irvingwangjr/agent-ci", repo_dir)])
+            self.assertEqual(res_dirty["events"], [])
+            self.assertEqual(wt_dirty.pulled, [])
+
+            # Non-main branch -> skip
+            wt_branch = FakeWorktreeManager(repo_dir, head_sha="old111", remote_sha="new222", dirty=False, current_branch="feat/wip")
+            orch_branch = Orchestrator(gh=FakeGitHub(), agy=FakeAgy(), worktrees=wt_branch, state_file=repo_dir / "state.json")
+            res_branch = orch_branch.run_once([WatchedRepo("Irvingwangjr/agent-ci", repo_dir)])
+            self.assertEqual(res_branch["events"], [])
+            self.assertEqual(wt_branch.pulled, [])
+
+    def test_cd_aborts_before_pull_when_verify_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"cd":{"auto_pull_main":true,"post_pull_verify":["python3 -c \\"import sys; sys.exit(1)\\""]}}'
+            )
+            wt = FakeWorktreeManager(repo_dir, head_sha="old111", remote_sha="bad999", dirty=False, current_branch="main")
+            orch = Orchestrator(gh=FakeGitHub(), agy=FakeAgy(), worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/agent-ci", repo_dir)])
+
+            self.assertEqual(res["events"][0]["action"], "cd_verify_failed")
+            self.assertEqual(wt.pulled, [])
+            self.assertEqual(wt.reset_to, [])
+            self.assertEqual(wt.head_sha, "old111")
 
 
 if __name__ == "__main__":
