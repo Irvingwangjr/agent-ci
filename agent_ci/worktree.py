@@ -7,25 +7,58 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Iterator, Optional
 
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agent-ci-worktrees"
+
+TRANSIENT_GIT_ERROR_RE = re.compile(
+    r"(?i)(empty reply from server|failed to connect|couldn't connect to server|"
+    r"connect tunnel failed|http2 framing|connection reset|recv failure|"
+    r"operation timed out|tls handshake timeout|ssl_connect|could not resolve host|"
+    r"the requested url returned error:\s*5\d\d|\b50[234]\b)"
+)
+
+
+class TransientGitNetworkError(RuntimeError):
+    """Raised when git fetch/push fails due to transient network/proxy issues after retries."""
 
 
 def _slug(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "repo"
 
 
-def run_git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        ["git"] + args,
-        cwd=str(cwd),
-        text=True,
-        capture_output=True,
-    )
-    if check and proc.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed in {cwd}: {proc.stderr.strip()}")
+def run_git(
+    args: list[str],
+    cwd: Path,
+    check: bool = True,
+    retry_network: bool = False,
+    retries: int = 4,
+) -> subprocess.CompletedProcess:
+    attempts = retries if retry_network else 1
+    proc = None
+    for attempt in range(attempts):
+        proc = subprocess.run(
+            ["git"] + args,
+            cwd=str(cwd),
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            return proc
+        err_text = proc.stderr.strip()
+        is_transient = bool(TRANSIENT_GIT_ERROR_RE.search(err_text))
+        if retry_network and is_transient and attempt < attempts - 1:
+            time.sleep(2 * (2 ** attempt))
+            continue
+        if check:
+            msg = f"git {' '.join(args)} failed in {cwd}: {err_text}"
+            if retry_network and is_transient:
+                raise TransientGitNetworkError(msg)
+            raise RuntimeError(msg)
+        return proc
+    assert proc is not None
     return proc
 
 
@@ -54,7 +87,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path, retry_network=True)
         # Reset local branch if a stale failed attempt left it behind
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
@@ -77,7 +110,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-fix-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path, retry_network=True)
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
             ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{branch_name}"],
@@ -100,8 +133,8 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-review-{commit_sha[:10]}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False)
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False, retry_network=True)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False, retry_network=True)
         run_git(["worktree", "add", "--detach", str(wt_path), commit_sha], cwd=repo_path)
         try:
             yield wt_path
@@ -127,7 +160,7 @@ class WorktreeManager:
         args = ["-c", "http.version=HTTP/1.1", "push", "-u", "origin", branch_name]
         if force_with_lease:
             args.insert(3, "--force-with-lease")
-        run_git(args, cwd=wt_path)
+        run_git(args, cwd=wt_path, retry_network=True)
 
     @staticmethod
     def get_changed_files(wt_path: Path, base_ref: str) -> list[str]:
@@ -140,7 +173,7 @@ class WorktreeManager:
 
     @staticmethod
     def fetch_branch(repo_path: Path, branch: str) -> None:
-        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch], cwd=repo_path, retry_network=True)
 
     @staticmethod
     def get_ref_sha(repo_path: Path, ref: str) -> str:

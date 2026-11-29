@@ -33,7 +33,7 @@ from .config import (
     save_json,
 )
 from .github import GitHubClient, parse_diff_valid_lines
-from .worktree import WorktreeManager
+from .worktree import TransientGitNetworkError, WorktreeManager
 
 
 @dataclass
@@ -550,7 +550,7 @@ class Orchestrator:
                     if STATUS_RISK_GATE in checks.failed:
                         checks.failed.remove(STATUS_RISK_GATE)
                 risk_state_map[risk_key] = head_sha
-            if high_risk_hits and LABEL_NEEDS_HUMAN not in labels:
+            if high_risk_hits and LABEL_AUTO_MERGE in labels:
                 events.append({
                     "repo": repo,
                     "pr": pr_num,
@@ -558,19 +558,19 @@ class Orchestrator:
                     "high_risk_files": high_risk_hits,
                 })
                 if not self.dry_run:
-                    self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
-                    if LABEL_AUTO_MERGE in labels:
-                        self.gh.remove_pr_label(repo, pr_num, LABEL_AUTO_MERGE)
+                    self.gh.remove_pr_label(repo, pr_num, LABEL_AUTO_MERGE)
+                    if LABEL_READY not in labels:
+                        self.gh.add_pr_label(repo, pr_num, LABEL_READY)
                     files_md = "\n".join(f"- `{p}`" for p in high_risk_hits)
                     self.gh.comment_pr(
                         repo,
                         pr_num,
-                        f"🛑 **High-Risk Gate Triggered** (commit `{head_sha[:7]}`)\n\n"
+                        f"🛡️ **High-Risk Gate Notice** (commit `{head_sha[:7]}`)\n\n"
                         f"This PR modifies protected paths and will **NOT** auto-merge:\n{files_md}\n\n"
-                        f"Added `{LABEL_NEEDS_HUMAN}` for manual review and merge.",
+                        f"Automated Review & Fix loops will still continue; switched `{LABEL_AUTO_MERGE}` → `{LABEL_READY}` for final manual merge.",
                     )
-                labels.add(LABEL_NEEDS_HUMAN)
                 labels.discard(LABEL_AUTO_MERGE)
+                labels.add(LABEL_READY)
 
         # Even if high-risk (needs-human), we STILL want to run read-only Auto Code Review once
         # so the human reviewer gets an AI review summary alongside the risk warning!
@@ -1061,8 +1061,6 @@ class Orchestrator:
                 or ""
             )
             pr_labels = [LABEL_AUTO_MERGE if (is_auto_merge and not high_risk_hits) else LABEL_READY]
-            if high_risk_hits:
-                pr_labels.append(LABEL_NEEDS_HUMAN)
 
             pr_body = (
                 f"Closes #{issue_num}\n\n"
@@ -1091,6 +1089,12 @@ class Orchestrator:
                 f"接下来将自动进入独立只读 Code Review。",
             )
 
+        except TransientGitNetworkError as exc:
+            # Transient git/proxy failure: never tag needs-human; release lock for next tick auto-retry
+            dispatched.pop(issue_key, None)
+            save_json(self.state_file, state)
+            self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
+            return {"repo": repo, "issue": issue_num, "action": "issue_transient_network_retry", "error": str(exc)}
         except Exception as exc:
             self.gh.add_issue_label(repo, issue_num, LABEL_NEEDS_HUMAN)
             self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)

@@ -383,7 +383,8 @@ class TestOrchestrator(unittest.TestCase):
             orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir, head_sha="sha777"), state_file=repo_dir / "state.json")
             orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
 
-            self.assertIn((7, LABEL_NEEDS_HUMAN), gh.pr_labels_added)
+            self.assertNotIn((7, LABEL_NEEDS_HUMAN), gh.pr_labels_added)
+            self.assertIn((7, LABEL_READY), gh.pr_labels_added)
             self.assertIn((7, LABEL_AUTO_MERGE), gh.pr_labels_removed)
             self.assertEqual(gh.merged_prs, [])
 
