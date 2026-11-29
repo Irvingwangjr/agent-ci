@@ -198,6 +198,34 @@ class TestAgyRunner(unittest.TestCase):
         self.assertFalse(res.used_fallback)
         self.assertIn("missing required schema keys", res.error)
 
+    def test_no_fallback_on_prose_only_schema_error_mentioning_quota(self):
+        runner = AgyRunner(agy_bin="/bin/echo")
+        prose_only_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps({
+                "conversation_id": "conv-prose-only",
+                "status": "SUCCESS",
+                "response": (
+                    "I reviewed the quota, rate limit, 429, and capacity exhaustion "
+                    "handling in agy_runner.py and everything looks good."
+                ),
+            }),
+            stderr="",
+        )
+        chain = ["claude-opus-5-5-high", "claude-sonnet-5-5-high"]
+        with mock.patch("agent_ci.agy_runner.resolve_agy_binary", return_value="/bin/echo"), \
+             mock.patch("subprocess.run", return_value=prose_only_proc) as mocked_run:
+            res = runner.run_review("review", Path("/tmp"), chain)
+
+        self.assertFalse(res.ok)
+        self.assertEqual(res.structured_output, {})
+        self.assertEqual(mocked_run.call_count, 1)
+        self.assertEqual(res.model_used, "claude-opus-5-5-high")
+        self.assertEqual(res.attempted_models, ["claude-opus-5-5-high"])
+        self.assertFalse(res.used_fallback)
+        self.assertIn("payload is not a non-empty JSON object", res.error)
+
     def test_timeout_without_quota_does_not_fallback_but_quota_timeout_does(self):
         runner = AgyRunner(agy_bin="/bin/echo")
         chain = ["gemini-4-neon-high", "gemini-4-carbon-high"]
@@ -298,6 +326,13 @@ class TestAgyRunner(unittest.TestCase):
                 structured_output={"labels": ["agent:ready"]},
                 raw_response="quota 429 capacity",
                 error="agy returned status=SUCCESS with invalid structured_output (missing required schema keys)",
+            ),
+            AgyExecutionResult(
+                ok=False,
+                status="SUCCESS",
+                structured_output={},
+                raw_response="Reviewed quota, rate limit, 429, and capacity logic in prose only",
+                error="agy returned status=SUCCESS with invalid structured_output (payload is not a non-empty JSON object)",
             ),
             AgyExecutionResult(ok=False, status="ERROR", error="Failed on issue #429 commit abc429def"),
         ]

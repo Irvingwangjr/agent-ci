@@ -53,7 +53,7 @@ def is_quota_or_capacity_error(result: AgyExecutionResult) -> bool:
     if result.ok:
         return False
     fields = [result.status, result.error, result.stderr]
-    if result.status.upper() != "SUCCESS" or not result.structured_output:
+    if result.status.upper() != "SUCCESS":
         fields.append(result.raw_response)
     combined = "\n".join(f for f in fields if f)
     return bool(QUOTA_CAPACITY_ERROR_RE.search(combined))
