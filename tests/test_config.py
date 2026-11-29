@@ -154,6 +154,26 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded[0].repo, "Irvingwangjr/demo")
             self.assertEqual(loaded[0].local_path, repo_dir.resolve())
 
+    def test_repo_config_default_allowed_actors_is_empty(self):
+        self.assertEqual(RepoConfig().allowed_actors, set())
+        self.assertEqual(RepoConfig.from_dict({}).allowed_actors, set())
+        self.assertEqual(RepoConfig.from_dict({"allowed_actors": []}).allowed_actors, set())
+        self.assertEqual(RepoConfig.from_dict({"allowed_actors": ["", "  "]}).allowed_actors, set())
+        self.assertEqual(RepoConfig.from_dict({"allowed_actors": "alice"}).allowed_actors, set())
+        self.assertEqual(
+            RepoConfig.from_dict({"allowed_actors": [" alice ", "bob"]}).allowed_actors,
+            {"alice", "bob"},
+        )
+
+    def test_watched_repo_load_config_empty_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            watched_empty = WatchedRepo("owner/demo", repo_dir)
+            self.assertEqual(watched_empty.load_repo_config().allowed_actors, set())
+
+            watched_override = WatchedRepo("owner/demo", repo_dir, allowed_actors_override={"alice"})
+            self.assertEqual(watched_override.load_repo_config().allowed_actors, {"alice"})
+
     def test_default_high_risk_paths_protect_self_config_and_agent_rules(self):
         hits = match_high_risk_files(
             [

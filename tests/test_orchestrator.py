@@ -14,6 +14,7 @@ from agent_ci.config import (
     STATUS_CODE_REVIEW,
     STATUS_LOCAL_QA,
     STATUS_RISK_GATE,
+    RepoConfig,
     WatchedRepo,
 )
 from agent_ci.github import parse_diff_valid_lines
@@ -968,6 +969,111 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(gh.merged_prs, [(15, "sha1515")])
             self.assertIn((15, LABEL_IN_PROGRESS), gh.issue_labels_removed)
             self.assertEqual(res["events"][0]["action"], "auto_merge")
+
+    def test_empty_allowed_actors_skips_all_issues_and_prs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text("{}")
+            issue = {
+                "number": 42,
+                "title": "Should be skipped when allowed_actors is empty",
+                "body": "Do something",
+                "author": {"login": "octocat"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "url": "https://github.com/octocat/demo/issues/42",
+                "comments": [],
+            }
+            pr = {
+                "number": 43,
+                "title": "PR should be skipped when allowed_actors is empty",
+                "body": "Closes #42",
+                "url": "https://github.com/octocat/demo/pull/43",
+                "headRefName": "agent/issue-42",
+                "headRefOid": "sha4343",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "octocat/demo"},
+                "author": {"login": "octocat"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha4343",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(issues=[issue], prs=[pr])
+            agy = FakeAgy()
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha4343"),
+                state_file=repo_dir / "state.json",
+            )
+            res = orch.run_once([WatchedRepo("octocat/demo", repo_dir)])
+
+            self.assertEqual(res["events"], [])
+            self.assertEqual(agy.dev_calls, 0)
+            self.assertEqual(agy.review_calls, 0)
+            self.assertEqual(gh.created_prs, [])
+            self.assertEqual(gh.merged_prs, [])
+            self.assertEqual(gh.statuses, [])
+
+    def test_process_pr_fails_closed_for_empty_or_unauthorized_actor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            pr = {
+                "number": 44,
+                "title": "External PR",
+                "body": "",
+                "url": "https://github.com/octocat/demo/pull/44",
+                "headRefName": "feat/x",
+                "headRefOid": "sha4444",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "octocat/demo"},
+                "author": {"login": "stranger"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha4444",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy()
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha4444"),
+                state_file=repo_dir / "state.json",
+            )
+            entry = WatchedRepo("octocat/demo", repo_dir)
+            self.assertEqual(orch._process_pr(entry, RepoConfig(), pr, {}), [])
+            self.assertEqual(
+                orch._process_pr(entry, RepoConfig(allowed_actors={"octocat"}), pr, {}),
+                [],
+            )
+            self.assertEqual(gh.statuses, [])
+            self.assertEqual(agy.dev_calls, 0)
+            self.assertEqual(agy.review_calls, 0)
 
     def test_review_error_does_not_rerun_on_subsequent_ticks(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -380,6 +380,9 @@ class Orchestrator:
         if cd_event:
             events.append(cd_event)
 
+        if not cfg.allowed_actors:
+            return events
+
         prs = self.gh.list_open_prs(repo)
 
         linked_issues = set()
@@ -519,8 +522,8 @@ class Orchestrator:
         labels = {l["name"] for l in (pr.get("labels") or {}).get("nodes") or []}
         events: List[Dict[str, Any]] = []
 
-        # Security: strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
-        if pr_author not in cfg.allowed_actors:
+        # Security: fail closed when allowed_actors is empty, and strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
+        if not cfg.allowed_actors or pr_author not in cfg.allowed_actors:
             return events
         if head_repo and head_repo.lower() != repo.lower():
             return events

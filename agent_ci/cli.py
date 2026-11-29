@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import List, Optional
 
-from . import AGENTS_DIR, TEMPLATES_DIR, __version__
+from . import AGENTS_DIR, PACKAGE_ROOT, TEMPLATES_DIR, __version__
 from .agy_runner import resolve_agy_binary
 from .config import (
     DEFAULT_LOCK_FILE,
@@ -19,11 +21,37 @@ from .config import (
     load_json,
     load_watched_repos,
     register_watched_repo,
+    save_json,
 )
 from .github import GitHubClient
 from .orchestrator import Orchestrator, host_lock
 
 GLOBAL_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"
+GITHUB_REMOTE_RE = re.compile(
+    r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def parse_github_remote_repo(url: str) -> Optional[str]:
+    """Extract GitHub owner/repo from an HTTPS or SSH remote URL."""
+    m = GITHUB_REMOTE_RE.search(url.strip())
+    return m.group(1) if m else None
+
+
+def infer_control_repo(repo_root: Path = PACKAGE_ROOT) -> Optional[str]:
+    """Infer owner/repo from the agent-ci checkout's origin git remote."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_github_remote_repo(proc.stdout)
 
 
 def cmd_version(_args: argparse.Namespace) -> int:
@@ -47,7 +75,8 @@ def cmd_install_agents(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(_args: argparse.Namespace) -> int:
+def cmd_doctor(args: argparse.Namespace) -> int:
+    repos_file = Path(getattr(args, "repos_file", DEFAULT_REPOS_FILE))
     report = {
         "version": __version__,
         "gh": shutil.which("gh"),
@@ -55,8 +84,9 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "agy": None,
         "gh_user": None,
         "installed_agents": [],
-        "watched_repos_file": str(DEFAULT_REPOS_FILE),
+        "watched_repos_file": str(repos_file),
         "watched_repos_count": 0,
+        "warnings": [],
         "ok": True,
     }
     try:
@@ -78,26 +108,44 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         else:
             report["ok"] = False
 
-    repos = load_watched_repos()
+    repos = load_watched_repos(repos_file)
     report["watched_repos_count"] = len(repos)
+    for r in repos:
+        if not r.enabled:
+            continue
+        cfg = r.load_repo_config()
+        if not cfg.allowed_actors:
+            report["warnings"].append(
+                f"{r.repo}: allowed_actors is empty (fail closed — no issues or PRs will be processed)"
+            )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if report["ok"] else 1
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
-    repos = load_watched_repos()
+def cmd_status(args: argparse.Namespace) -> int:
+    repos_file = Path(getattr(args, "repos_file", DEFAULT_REPOS_FILE))
+    repos = load_watched_repos(repos_file)
     state = load_json(DEFAULT_STATE_FILE, {})
+    watched_out = []
+    warnings = []
+    for r in repos:
+        cfg = r.load_repo_config()
+        entry_out = {
+            "repo": r.repo,
+            "local_path": str(r.local_path),
+            "enabled": r.enabled,
+            "exists": r.local_path.exists(),
+            "has_config": (r.local_path / ".agent-ci.json").exists(),
+            "allowed_actors": sorted(cfg.allowed_actors),
+        }
+        if r.enabled and not cfg.allowed_actors:
+            warn = f"{r.repo}: allowed_actors is empty (fail closed — no issues or PRs will be processed)"
+            entry_out["warning"] = warn
+            warnings.append(warn)
+        watched_out.append(entry_out)
     out = {
-        "watched_repos": [
-            {
-                "repo": r.repo,
-                "local_path": str(r.local_path),
-                "enabled": r.enabled,
-                "exists": r.local_path.exists(),
-                "has_config": (r.local_path / ".agent-ci.json").exists(),
-            }
-            for r in repos
-        ],
+        "watched_repos": watched_out,
+        "warnings": warnings,
         "state": state,
     }
     print(json.dumps(out, indent=2, ensure_ascii=False))
@@ -163,16 +211,43 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         print(f"[ERROR] Unsupported stack '{stack}'. Expected template: {tpl_cfg}", file=sys.stderr)
         return 1
 
+    control_repo = args.control_repo or infer_control_repo()
+    if not control_repo:
+        print(
+            "[ERROR] --control-repo not provided and could not be inferred from agent-ci git origin remote.",
+            file=sys.stderr,
+        )
+        return 1
+
     caller_tpl = TEMPLATES_DIR / "caller-agent-ci.yml"
     try:
         rendered_caller = render_caller_workflow(
             caller_tpl.read_text(encoding="utf-8"),
-            args.control_repo,
+            control_repo,
             args.control_ref,
         )
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
+
+    gh = GitHubClient()
+    allowed_actors = [a.strip() for a in (args.allowed_actors or []) if a and a.strip()]
+    if not allowed_actors:
+        try:
+            login = gh.get_authenticated_user()
+        except Exception as exc:
+            print(
+                f"[ERROR] --allowed-actors not provided and failed to detect gh authenticated user: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if not login:
+            print(
+                "[ERROR] --allowed-actors not provided and `gh api user --jq .login` returned empty.",
+                file=sys.stderr,
+            )
+            return 1
+        allowed_actors = [login]
 
     control_ref = args.control_ref.strip()
     if control_ref in {"main", "master"}:
@@ -184,7 +259,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     dst_cfg = local_path / ".agent-ci.json"
     if not dst_cfg.exists() or args.force:
-        shutil.copy2(tpl_cfg, dst_cfg)
+        tpl_data = load_json(tpl_cfg, {})
+        tpl_data["allowed_actors"] = allowed_actors
+        save_json(dst_cfg, tpl_data)
 
     wf_dir = local_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
@@ -192,7 +269,6 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     if not dst_wf.exists() or args.force:
         dst_wf.write_text(rendered_caller, encoding="utf-8")
 
-    gh = GitHubClient()
     gh.ensure_labels(args.repo)
 
     governance = None
@@ -208,7 +284,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     register_watched_repo(
         repo=args.repo,
         local_path=local_path,
-        allowed_actors=args.allowed_actors,
+        allowed_actors=allowed_actors,
         repos_file=Path(args.repos_file),
     )
 
@@ -216,7 +292,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         "repo": args.repo,
         "local_path": str(local_path),
         "stack": stack,
+        "control_repo": control_repo,
         "control_ref": control_ref,
+        "allowed_actors": allowed_actors,
         "config_file": str(dst_cfg),
         "workflow_file": str(dst_wf),
         "labels_synced": True,
@@ -234,12 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.set_defaults(func=cmd_version)
 
     p_doc = sub.add_parser("doctor", help="Check gh, agy, git, custom agents, and watched repos")
+    p_doc.add_argument("--repos-file", default=str(DEFAULT_REPOS_FILE))
     p_doc.set_defaults(func=cmd_doctor)
 
     p_ia = sub.add_parser("install-agents", help="Install ci-dev & ci-reviewer into ~/.gemini/config/agents/")
     p_ia.set_defaults(func=cmd_install_agents)
 
     p_st = sub.add_parser("status", help="Show watched repos and orchestrator state")
+    p_st.add_argument("--repos-file", default=str(DEFAULT_REPOS_FILE))
     p_st.set_defaults(func=cmd_status)
 
     p_once = sub.add_parser("run-once", help="Run a single poll & execution tick")
@@ -261,13 +341,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--repo", required=True, help="owner/repo on GitHub")
     p_boot.add_argument("--local-path", required=True, help="Local git checkout path")
     p_boot.add_argument("--stack", required=True, choices=["ios", "node-xhs", "go", "python"])
-    p_boot.add_argument("--control-repo", default="Irvingwangjr/agent-ci")
+    p_boot.add_argument(
+        "--control-repo",
+        default=None,
+        help="owner/repo hosting reusable workflows (default: inferred from agent-ci git origin remote)",
+    )
     p_boot.add_argument(
         "--control-ref",
         default="main",
         help="Git ref (recommended: release tag or full 40-char commit SHA) for reusable workflow",
     )
-    p_boot.add_argument("--allowed-actors", nargs="+", default=["Irvingwangjr"])
+    p_boot.add_argument(
+        "--allowed-actors",
+        nargs="+",
+        default=None,
+        help="GitHub logins allowed to trigger issues/PRs (default: current gh authenticated user)",
+    )
     p_boot.add_argument("--apply-protection", action="store_true", help="Lock main branch protection (Public/Pro repos)")
     p_boot.add_argument("--force", action="store_true", help="Overwrite existing .agent-ci.json and caller workflow")
     p_boot.add_argument("--repos-file", default=str(DEFAULT_REPOS_FILE))

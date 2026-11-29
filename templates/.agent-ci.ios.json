@@ -1,7 +1,7 @@
 {
   "stack": "ios",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [],
   "local_checks": [
     "python3 scripts/preflight_audit.py --project . || true",
     "./scripts/sim_visual_qa.sh"

@@ -1,7 +1,7 @@
 {
   "stack": "node-xhs",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [],
   "local_checks": [
     "npm test",
     "npm run build"
