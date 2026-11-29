@@ -62,6 +62,7 @@ class RepoConfig:
     stack: str = "generic"
     default_branch: str = "main"
     allowed_actors: Set[str] = field(default_factory=set)
+    trusted_bots: Set[str] = field(default_factory=set)
     local_checks: List[str] = field(default_factory=list)
     required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW])
     high_risk_paths: List[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATHS))
@@ -85,10 +86,17 @@ class RepoConfig:
             allowed_set = {a.strip() for a in actors if isinstance(a, str) and a.strip()}
         else:
             allowed_set = set()
+        raw_bots = data.get("trusted_bots")
+        trusted_bots = (
+            {b.strip() for b in raw_bots if isinstance(b, str) and b.strip()}
+            if isinstance(raw_bots, (list, set, tuple))
+            else set()
+        )
         return cls(
             stack=str(data.get("stack", "generic")),
             default_branch=str(data.get("default_branch", "main")),
             allowed_actors=allowed_set,
+            trusted_bots=trusted_bots,
             local_checks=list(data.get("local_checks") or []),
             required_ci_checks=list(data.get("required_ci_checks") or [STATUS_CODE_REVIEW]),
             high_risk_paths=list(

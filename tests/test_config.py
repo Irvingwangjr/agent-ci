@@ -53,6 +53,18 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.review_model, "claude-opus-5-5-high")
         self.assertEqual(cfg.max_rounds, 2)
         self.assertEqual(cfg.high_risk_paths, ["secret/*"])
+        self.assertEqual(cfg.trusted_bots, set())
+
+    def test_repo_config_trusted_bots_parsing(self):
+        cfg_explicit = RepoConfig.from_dict({
+            "trusted_bots": ["review-helper[bot]", "", "  "],
+        })
+        self.assertEqual(cfg_explicit.trusted_bots, {"review-helper[bot]"})
+
+        cfg_invalid = RepoConfig.from_dict({
+            "trusted_bots": "not-a-list",
+        })
+        self.assertEqual(cfg_invalid.trusted_bots, set())
 
     def test_register_watched_repo_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:

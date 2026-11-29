@@ -185,6 +185,20 @@ def cmd_poll(args: argparse.Namespace) -> int:
         return 0
 
 
+def render_caller_workflow(template_text: str, control_repo: str, control_ref: str) -> str:
+    repo = control_repo.strip()
+    ref = control_ref.strip()
+    if not repo or "/" not in repo or any(ch.isspace() for ch in repo):
+        raise ValueError(f"Invalid control_repo: {control_repo!r}")
+    if not ref or any(ch.isspace() for ch in ref):
+        raise ValueError(f"Invalid control_ref: {control_ref!r}")
+    return (
+        template_text
+        .replace("{{CONTROL_REPO}}", repo)
+        .replace("{{CONTROL_REF}}", ref)
+    )
+
+
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     local_path = Path(args.local_path).expanduser().resolve()
     if not local_path.exists():
@@ -203,6 +217,17 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
             "[ERROR] --control-repo not provided and could not be inferred from agent-ci git origin remote.",
             file=sys.stderr,
         )
+        return 1
+
+    caller_tpl = TEMPLATES_DIR / "caller-agent-ci.yml"
+    try:
+        rendered_caller = render_caller_workflow(
+            caller_tpl.read_text(encoding="utf-8"),
+            control_repo,
+            args.control_ref,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
     gh = GitHubClient()
@@ -224,19 +249,25 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
             return 1
         allowed_actors = [login]
 
+    control_ref = args.control_ref.strip()
+    if control_ref in {"main", "master"}:
+        print(
+            f"[WARNING] --control-ref is set to mutable branch '{control_ref}'. "
+            "Pin to an immutable release tag (e.g. v0.1.0) or full 40-char commit SHA for production repos.",
+            file=sys.stderr,
+        )
+
     dst_cfg = local_path / ".agent-ci.json"
     if not dst_cfg.exists() or args.force:
         tpl_data = load_json(tpl_cfg, {})
         tpl_data["allowed_actors"] = allowed_actors
         save_json(dst_cfg, tpl_data)
 
-    caller_tpl = TEMPLATES_DIR / "caller-agent-ci.yml"
     wf_dir = local_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
     dst_wf = wf_dir / "agent-ci-risk-gate.yml"
     if not dst_wf.exists() or args.force:
-        content = caller_tpl.read_text(encoding="utf-8").replace("{{CONTROL_REPO}}", control_repo)
-        dst_wf.write_text(content, encoding="utf-8")
+        dst_wf.write_text(rendered_caller, encoding="utf-8")
 
     gh.ensure_labels(args.repo)
 
@@ -262,6 +293,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         "local_path": str(local_path),
         "stack": stack,
         "control_repo": control_repo,
+        "control_ref": control_ref,
         "allowed_actors": allowed_actors,
         "config_file": str(dst_cfg),
         "workflow_file": str(dst_wf),
@@ -313,6 +345,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--control-repo",
         default=None,
         help="owner/repo hosting reusable workflows (default: inferred from agent-ci git origin remote)",
+    )
+    p_boot.add_argument(
+        "--control-ref",
+        default="main",
+        help="Git ref (recommended: release tag or full 40-char commit SHA) for reusable workflow",
     )
     p_boot.add_argument(
         "--allowed-actors",
