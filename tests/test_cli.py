@@ -3,12 +3,14 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from agent_ci import __version__
-from agent_ci.cli import main
+from agent_ci.cli import main, parse_github_remote_repo
+from agent_ci.config import load_watched_repos, register_watched_repo
 
 
 class TestCli(unittest.TestCase):
@@ -65,6 +67,138 @@ class TestCli(unittest.TestCase):
         mocked_sleep.assert_called_once_with(20)
         self.assertIn("[agent-ci] Poll error: boom", err.getvalue())
         self.assertIn("[agent-ci] Stopped.", out.getvalue())
+
+    def test_parse_github_remote_repo(self):
+        self.assertEqual(parse_github_remote_repo("https://github.com/octocat/agent-ci.git"), "octocat/agent-ci")
+        self.assertEqual(parse_github_remote_repo("https://github.com/octocat/agent-ci"), "octocat/agent-ci")
+        self.assertEqual(parse_github_remote_repo("https://github.com/octocat/agent-ci/"), "octocat/agent-ci")
+        self.assertEqual(parse_github_remote_repo("git@github.com:octocat/agent-ci.git"), "octocat/agent-ci")
+        self.assertEqual(parse_github_remote_repo("ssh://git@github.com/octocat/agent-ci.git"), "octocat/agent-ci")
+        self.assertIsNone(parse_github_remote_repo("https://gitlab.com/octocat/agent-ci.git"))
+        self.assertIsNone(parse_github_remote_repo("not-a-url"))
+
+    def test_doctor_and_status_warn_when_allowed_actors_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repos_file = tmp_path / "repos.json"
+            empty_repo = tmp_path / "empty-repo"
+            empty_repo.mkdir()
+            (empty_repo / ".agent-ci.json").write_text("{}")
+
+            ok_repo = tmp_path / "ok-repo"
+            ok_repo.mkdir()
+            (ok_repo / ".agent-ci.json").write_text('{"allowed_actors": ["octocat"]}')
+
+            register_watched_repo("octocat/empty-repo", empty_repo, None, repos_file)
+            register_watched_repo("octocat/ok-repo", ok_repo, None, repos_file)
+
+            fake_agents = tmp_path / "agents"
+            for name in ("ci-dev", "ci-reviewer"):
+                d = fake_agents / name
+                d.mkdir(parents=True)
+                (d / "agent.md").write_text("ok")
+
+            fake_gh = mock.Mock()
+            fake_gh.get_authenticated_user.return_value = "octocat"
+
+            doc_out = io.StringIO()
+            with mock.patch("agent_ci.cli.GLOBAL_AGENTS_DIR", fake_agents), \
+                 mock.patch("agent_ci.cli.resolve_agy_binary", return_value="/usr/local/bin/agy"), \
+                 mock.patch("agent_ci.cli.GitHubClient", return_value=fake_gh), \
+                 contextlib.redirect_stdout(doc_out):
+                code = main(["doctor", "--repos-file", str(repos_file)])
+
+            self.assertEqual(code, 0)
+            doc_report = json.loads(doc_out.getvalue())
+            self.assertEqual(len(doc_report["warnings"]), 1)
+            self.assertIn("octocat/empty-repo", doc_report["warnings"][0])
+            self.assertIn("allowed_actors", doc_report["warnings"][0])
+
+            st_out = io.StringIO()
+            with contextlib.redirect_stdout(st_out):
+                code = main(["status", "--repos-file", str(repos_file)])
+
+            self.assertEqual(code, 0)
+            st_report = json.loads(st_out.getvalue())
+            self.assertEqual(len(st_report["warnings"]), 1)
+            self.assertIn("octocat/empty-repo", st_report["warnings"][0])
+            by_repo = {r["repo"]: r for r in st_report["watched_repos"]}
+            self.assertEqual(by_repo["octocat/empty-repo"]["allowed_actors"], [])
+            self.assertIn("warning", by_repo["octocat/empty-repo"])
+            self.assertEqual(by_repo["octocat/ok-repo"]["allowed_actors"], ["octocat"])
+            self.assertNotIn("warning", by_repo["octocat/ok-repo"])
+
+    def test_bootstrap_defaults_allowed_actors_from_gh_and_infers_control_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "demo"
+            repo_dir.mkdir()
+            repos_file = tmp_path / "repos.json"
+
+            fake_gh = mock.Mock()
+            fake_gh.get_authenticated_user.return_value = "octocat"
+
+            out = io.StringIO()
+            with mock.patch("agent_ci.cli.GitHubClient", return_value=fake_gh), \
+                 mock.patch("agent_ci.cli.infer_control_repo", return_value="octocat/agent-ci"), \
+                 contextlib.redirect_stdout(out):
+                code = main([
+                    "bootstrap",
+                    "--repo", "octocat/demo",
+                    "--local-path", str(repo_dir),
+                    "--stack", "python",
+                    "--repos-file", str(repos_file),
+                ])
+
+            self.assertEqual(code, 0)
+            res = json.loads(out.getvalue())
+            self.assertEqual(res["control_repo"], "octocat/agent-ci")
+            self.assertEqual(res["allowed_actors"], ["octocat"])
+            fake_gh.get_authenticated_user.assert_called_once()
+            fake_gh.ensure_labels.assert_called_once_with("octocat/demo")
+
+            cfg_data = json.loads((repo_dir / ".agent-ci.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_data["allowed_actors"], ["octocat"])
+
+            wf_text = (repo_dir / ".github" / "workflows" / "agent-ci-risk-gate.yml").read_text(encoding="utf-8")
+            self.assertIn("octocat/agent-ci/.github/workflows/reusable-risk-gate.yml@main", wf_text)
+
+            watched = load_watched_repos(repos_file)
+            self.assertEqual(len(watched), 1)
+            self.assertEqual(watched[0].allowed_actors_override, {"octocat"})
+
+    def test_bootstrap_fails_when_control_repo_cannot_be_inferred(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            err = io.StringIO()
+            with mock.patch("agent_ci.cli.infer_control_repo", return_value=None), \
+                 contextlib.redirect_stderr(err):
+                code = main([
+                    "bootstrap",
+                    "--repo", "octocat/demo",
+                    "--local-path", str(repo_dir),
+                    "--stack", "python",
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("--control-repo", err.getvalue())
+
+    def test_bootstrap_fails_when_gh_user_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            fake_gh = mock.Mock()
+            fake_gh.get_authenticated_user.side_effect = RuntimeError("not logged in")
+            err = io.StringIO()
+            with mock.patch("agent_ci.cli.GitHubClient", return_value=fake_gh), \
+                 mock.patch("agent_ci.cli.infer_control_repo", return_value="octocat/agent-ci"), \
+                 contextlib.redirect_stderr(err):
+                code = main([
+                    "bootstrap",
+                    "--repo", "octocat/demo",
+                    "--local-path", str(repo_dir),
+                    "--stack", "python",
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("--allowed-actors", err.getvalue())
 
 
 if __name__ == "__main__":

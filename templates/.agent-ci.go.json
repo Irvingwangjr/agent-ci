@@ -1,7 +1,7 @@
 {
   "stack": "go",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [],
   "local_checks": [
     "go vet ./...",
     "go test -race ./..."

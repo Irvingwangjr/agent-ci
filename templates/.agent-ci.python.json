@@ -1,7 +1,7 @@
 {
   "stack": "python",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [],
   "local_checks": [
     "python3 -m unittest discover -s tests -v"
   ],
