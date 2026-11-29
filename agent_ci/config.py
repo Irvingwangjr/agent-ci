@@ -103,7 +103,7 @@ DEFAULT_HIGH_RISK_PATHS = [
 class RepoConfig:
     stack: str = "generic"
     default_branch: str = "main"
-    allowed_actors: Set[str] = field(default_factory=lambda: {"Irvingwangjr"})
+    allowed_actors: Set[str] = field(default_factory=set)
     trusted_bots: Set[str] = field(default_factory=set)
     local_checks: List[str] = field(default_factory=list)
     required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW])
@@ -140,14 +140,13 @@ class RepoConfig:
         timeouts = data.get("timeouts") or {}
         cd = data.get("cd") or {}
         actors = data.get("allowed_actors")
-        allowed_set = (
-            {a for a in actors if isinstance(a, str) and a.strip()}
-            if isinstance(actors, (list, set, tuple))
-            else set()
-        ) or {"Irvingwangjr"}
+        if isinstance(actors, (list, set, tuple)):
+            allowed_set = {a.strip() for a in actors if isinstance(a, str) and a.strip()}
+        else:
+            allowed_set = set()
         raw_bots = data.get("trusted_bots")
         trusted_bots = (
-            {b for b in raw_bots if isinstance(b, str) and b.strip()}
+            {b.strip() for b in raw_bots if isinstance(b, str) and b.strip()}
             if isinstance(raw_bots, (list, set, tuple))
             else set()
         )
@@ -225,12 +224,17 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
             continue
         models = item.get("models") or {}
         actors = item.get("allowed_actors")
+        allowed_override = (
+            {a.strip() for a in actors if isinstance(a, str) and a.strip()}
+            if isinstance(actors, (list, set, tuple))
+            else None
+        )
         entries.append(
             WatchedRepo(
                 repo=str(item["repo"]),
                 local_path=Path(os.path.expanduser(str(item["local_path"]))).resolve(),
                 enabled=bool(item.get("enabled", True)),
-                allowed_actors_override=set(actors) if actors else None,
+                allowed_actors_override=allowed_override or None,
                 dev_model_override=models.get("dev"),
                 review_model_override=models.get("review"),
             )
