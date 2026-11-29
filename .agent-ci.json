@@ -13,10 +13,12 @@
     ".github/workflows/*",
     ".agent-ci.json",
     "agents/*",
-    "scripts/install.sh",
+    "AGENTS.md",
+    "scripts/*",
     "agent_ci/github.py",
     "agent_ci/orchestrator.py",
     "agent_ci/config.py",
+    "agent_ci/worktree.py",
     "agent_ci/agy_runner.py"
   ],
   "models": {

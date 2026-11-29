@@ -41,6 +41,10 @@ DEFAULT_REVIEW_MODEL = "claude-opus-5-5-high"
 
 DEFAULT_HIGH_RISK_PATHS = [
     ".github/workflows/*",
+    ".agent-ci.json",
+    "agents/*",
+    "AGENTS.md",
+    "CLAUDE.md",
     "*Paywall*.swift",
     "*StoreManager*.swift",
     "*AppConfig*.swift",
