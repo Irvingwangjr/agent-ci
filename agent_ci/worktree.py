@@ -131,7 +131,7 @@ class WorktreeManager:
 
     @staticmethod
     def get_changed_files(wt_path: Path, base_ref: str) -> list[str]:
-        proc = run_git(["diff", "--name-only", f"{base_ref}...HEAD"], cwd=wt_path)
+        proc = run_git(["diff", "--name-only", "--no-renames", f"{base_ref}...HEAD"], cwd=wt_path)
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
     @staticmethod

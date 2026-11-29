@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 
 from agent_ci.config import (
+    DEFAULT_HIGH_RISK_PATHS,
     RepoConfig,
+    load_json,
     load_watched_repos,
     match_high_risk_files,
     register_watched_repo,
@@ -65,6 +67,39 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].repo, "Irvingwangjr/demo")
             self.assertEqual(loaded[0].local_path, repo_dir.resolve())
+
+    def test_default_high_risk_paths_protect_self_config_and_agent_rules(self):
+        hits = match_high_risk_files(
+            [
+                ".agent-ci.json",
+                "agents/ci-dev.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "src/app.py",
+            ],
+            DEFAULT_HIGH_RISK_PATHS,
+        )
+        self.assertEqual(
+            hits,
+            [".agent-ci.json", "agents/ci-dev.md", "AGENTS.md", "CLAUDE.md"],
+        )
+
+    def test_repo_agent_ci_json_protects_core_gate_files(self):
+        repo_cfg_path = Path(__file__).resolve().parent.parent / ".agent-ci.json"
+        cfg = RepoConfig.from_dict(load_json(repo_cfg_path, {}))
+        protected_samples = [
+            ".agent-ci.json",
+            "agents/ci-reviewer.md",
+            "AGENTS.md",
+            "agent_ci/orchestrator.py",
+            "agent_ci/config.py",
+            "agent_ci/worktree.py",
+            "agent_ci/agy_runner.py",
+            "scripts/install.sh",
+            "scripts/custom.sh",
+        ]
+        hits = match_high_risk_files(protected_samples + ["README.md"], cfg.high_risk_paths)
+        self.assertEqual(hits, protected_samples)
 
 
 if __name__ == "__main__":

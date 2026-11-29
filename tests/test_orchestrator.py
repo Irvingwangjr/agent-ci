@@ -105,10 +105,12 @@ class FakeWorktreeManager:
 
 
 class FakeGitHub:
-    def __init__(self, issues=None, prs=None, diff_text=SAMPLE_DIFF):
+    def __init__(self, issues=None, prs=None, diff_text=SAMPLE_DIFF, pr_files_map=None, pr_files_error=None):
         self.issues = issues or []
         self.prs = prs or []
         self.diff_text = diff_text
+        self.pr_files_map = dict(pr_files_map or {})
+        self.pr_files_error = pr_files_error
         self.statuses: List[Tuple[str, str, str, str]] = []
         self.reviews: List[Dict[str, Any]] = []
         self.pr_labels_added: List[Tuple[int, str]] = []
@@ -125,6 +127,21 @@ class FakeGitHub:
 
     def list_open_prs(self, repo: str):
         return list(self.prs)
+
+    def list_pr_files(self, repo: str, pr_number: int, expected_count: Optional[int] = None) -> List[str]:
+        if self.pr_files_error is not None:
+            raise self.pr_files_error
+        if pr_number in self.pr_files_map:
+            files = list(self.pr_files_map[pr_number])
+        else:
+            files = []
+            for pr in self.prs:
+                if pr.get("number") == pr_number:
+                    files = [f["path"] for f in (pr.get("files") or {}).get("nodes") or []]
+                    break
+        if expected_count is not None and len(files) < expected_count:
+            raise RuntimeError(f"PR #{pr_number} file list incomplete: fetched {len(files)}, expected {expected_count}")
+        return files
 
     def get_pr_diff(self, repo: str, pr_number: int) -> str:
         return self.diff_text
@@ -1124,6 +1141,140 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(events[0]["action"], "reviewed")
             self.assertEqual(events[0]["verdict"], "approve")
             self.assertEqual(state["reviewed_sha"]["Irvingwangjr/demo#PR24"], "sha_new")
+
+    def test_risk_gate_fails_closed_when_pr_files_fetch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"]}')
+            pr = {
+                "number": 30,
+                "title": "Large PR",
+                "body": "Closes #30",
+                "url": "https://github.com/Irvingwangjr/demo/pull/30",
+                "headRefName": "agent/issue-30",
+                "headRefOid": "sha3030",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "changedFiles": 120,
+                "closingIssuesReferences": {"nodes": [{"number": 30, "title": "Large PR"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": "sha3030", "statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr], pr_files_error=RuntimeError("gh api failed: HTTP 500"))
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=True, status="SUCCESS",
+                    structured_output={"verdict": "approve", "summary": "LGTM", "blocking_issues": [], "nits": []},
+                )
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir, head_sha="sha3030"), state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertIn((30, LABEL_NEEDS_HUMAN), gh.pr_labels_added)
+            self.assertIn((30, LABEL_AUTO_MERGE), gh.pr_labels_removed)
+            self.assertEqual(gh.merged_prs, [])
+            risk_statuses = [(st, desc) for _, ctx, st, desc in gh.statuses if ctx == STATUS_RISK_GATE]
+            self.assertEqual(len(risk_statuses), 1)
+            self.assertEqual(risk_statuses[0][0], "failure")
+            self.assertIn("failed closed", risk_statuses[0][1].lower())
+            self.assertTrue(any(ev.get("action") == "risk_escalate" and "error" in ev for ev in res["events"]))
+            self.assertTrue(any("Failed Closed" in body for kind, num, body in gh.comments if kind == "pr" and num == 30))
+
+    def test_risk_gate_blocks_auto_merge_on_renamed_protected_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"]}')
+            pr = {
+                "number": 31,
+                "title": "Rename workflow",
+                "body": "Closes #31",
+                "url": "https://github.com/Irvingwangjr/demo/pull/31",
+                "headRefName": "agent/issue-31",
+                "headRefOid": "sha3131",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "changedFiles": 1,
+                "closingIssuesReferences": {"nodes": [{"number": 31, "title": "Rename"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": "sha3131", "statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr], pr_files_map={31: [".github/workflows/ci.yml", "docs/ci.yml"]})
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=True, status="SUCCESS",
+                    structured_output={"verdict": "approve", "summary": "LGTM", "blocking_issues": [], "nits": []},
+                )
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir, head_sha="sha3131"), state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertIn((31, LABEL_NEEDS_HUMAN), gh.pr_labels_added)
+            self.assertIn((31, LABEL_AUTO_MERGE), gh.pr_labels_removed)
+            self.assertEqual(gh.merged_prs, [])
+            escalate = [ev for ev in res["events"] if ev.get("action") == "risk_escalate"]
+            self.assertEqual(len(escalate), 1)
+            self.assertEqual(escalate[0]["high_risk_files"], [".github/workflows/ci.yml"])
+
+    def test_risk_gate_blocks_auto_merge_on_fetch_error_even_if_previous_risk_status_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"required_ci_checks":["ci-tests","agy/code-review","agy/risk-gate"]}'
+            )
+            pr = {
+                "number": 32,
+                "title": "Transient API error on merge tick",
+                "body": "Closes #32",
+                "url": "https://github.com/Irvingwangjr/demo/pull/32",
+                "headRefName": "agent/issue-32",
+                "headRefOid": "sha3232",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "changedFiles": 1,
+                "closingIssuesReferences": {"nodes": [{"number": 32, "title": "Fix"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha3232",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        {"__typename": "CheckRun", "name": "ci-tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr], pr_files_error=RuntimeError("timeout"))
+            state_file = repo_dir / "state.json"
+            state_file.write_text('{"risk_checked_sha":{"Irvingwangjr/demo#PR32":"sha3232"}}')
+            orch = Orchestrator(gh=gh, agy=FakeAgy(), worktrees=FakeWorktreeManager(repo_dir, head_sha="sha3232"), state_file=state_file)
+            orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(gh.merged_prs, [])
 
 
 if __name__ == "__main__":
