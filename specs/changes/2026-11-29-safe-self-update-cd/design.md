@@ -20,7 +20,7 @@ Note: `post_pull_commands` uses portable command names (`LaunchAgent` / `systemd
 5. Record `old_sha = HEAD` and `remote_sha = origin/<default_branch>`. If `old_sha == remote_sha`, no-op.
 6. If `post_pull_verify` is configured, check out `remote_sha` in an isolated temporary detached worktree and run `post_pull_verify` **before** mutating the primary checkout. If verification fails, abort cleanly with `cd_verify_failed` (primary checkout is never touched and `git reset --hard` is never needed).
 7. Re-check `current_branch == default_branch` and `git status --porcelain` is still empty immediately before pulling.
-8. Run `git pull --ff-only origin <default_branch>`. If non-zero (diverged branch), skip safely with event `cd_skipped_diverged`.
+8. Run `git merge --ff-only <remote_sha>` to fast-forward strictly to the exact verified commit SHA (zero TOCTOU gap). If non-zero (diverged branch), skip safely with event `cd_skipped_diverged`.
 9. Run `post_pull_commands` (e.g., `agent-ci install-agents`).
 10. Emit `cd_updated` event with `old_sha` and `new_sha`.
 

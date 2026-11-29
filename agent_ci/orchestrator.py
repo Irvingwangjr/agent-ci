@@ -470,7 +470,7 @@ class Orchestrator:
                 "remote_sha": remote_sha,
             }
 
-        if not self.worktrees.fast_forward_pull(repo_path, branch):
+        if not self.worktrees.fast_forward_to_sha(repo_path, remote_sha):
             return {
                 "repo": entry.repo,
                 "action": "cd_skipped_diverged",

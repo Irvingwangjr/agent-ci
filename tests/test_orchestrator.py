@@ -91,11 +91,11 @@ class FakeWorktreeManager:
             return self.head_sha
         return self.remote_sha
 
-    def fast_forward_pull(self, repo_path: Path, branch: str) -> bool:
+    def fast_forward_to_sha(self, repo_path: Path, commit_sha: str) -> bool:
         if not self.ff_ok:
             return False
-        self.pulled.append(branch)
-        self.head_sha = self.remote_sha
+        self.pulled.append(commit_sha)
+        self.head_sha = commit_sha
         return True
 
     def hard_reset(self, repo_path: Path, commit_sha: str) -> None:

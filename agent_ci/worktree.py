@@ -147,9 +147,9 @@ class WorktreeManager:
         return run_git(["rev-parse", ref], cwd=repo_path).stdout.strip()
 
     @staticmethod
-    def fast_forward_pull(repo_path: Path, branch: str) -> bool:
+    def fast_forward_to_sha(repo_path: Path, commit_sha: str) -> bool:
         proc = run_git(
-            ["-c", "http.version=HTTP/1.1", "pull", "--ff-only", "origin", branch],
+            ["merge", "--ff-only", commit_sha],
             cwd=repo_path,
             check=False,
         )
