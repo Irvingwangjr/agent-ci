@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 from agent_ci.agy_runner import AgyExecutionResult
 from agent_ci.config import (
@@ -142,7 +143,13 @@ class FakeGitHub:
 
     def create_pr(self, repo, base, head, title, body, labels=None):
         pr_num = len(self.prs) + 1
-        self.created_prs.append({"number": pr_num, "head": head, "title": title, "labels": labels or []})
+        self.created_prs.append({
+            "number": pr_num,
+            "head": head,
+            "title": title,
+            "body": body,
+            "labels": labels or [],
+        })
         # Also append to open PR list so chained review sees it
         self.prs.append({
             "number": pr_num,
@@ -197,14 +204,27 @@ class FakeGitHub:
 
 
 class FakeAgy:
-    def __init__(self, dev_result: Optional[AgyExecutionResult] = None, review_result: Optional[AgyExecutionResult] = None):
+    def __init__(
+        self,
+        dev_result: Optional[AgyExecutionResult] = None,
+        review_result: Optional[AgyExecutionResult] = None,
+        dev_results: Optional[List[AgyExecutionResult]] = None,
+        on_dev_call=None,
+    ):
         self.dev_result = dev_result
+        self.dev_results = list(dev_results) if dev_results is not None else None
         self.review_result = review_result
+        self.on_dev_call = on_dev_call
         self.dev_calls = 0
         self.review_calls = 0
 
     def run_dev(self, prompt, cwd, model, timeout_seconds=1200):
+        idx = self.dev_calls
         self.dev_calls += 1
+        if self.on_dev_call is not None:
+            self.on_dev_call(idx)
+        if self.dev_results is not None:
+            return self.dev_results[min(idx, len(self.dev_results) - 1)]
         return self.dev_result
 
     def run_review(self, prompt, cwd, model, timeout_seconds=480):
@@ -467,6 +487,391 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(wt.pulled, [])
             self.assertEqual(wt.reset_to, [])
             self.assertEqual(wt.head_sha, "old111")
+
+    def test_issue_create_pr_failure_escalates_and_clears_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            gh = FakeGitHub(issues=[{
+                "number": 1,
+                "title": "Add feature",
+                "body": "Details",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/1",
+                "comments": [],
+            }])
+            gh.create_pr = mock.Mock(side_effect=RuntimeError("PR creation failed"))
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "feat: add feature",
+                        "pr_body": "Implemented feature.",
+                        "summary": "Done",
+                    },
+                )
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(wt.pushed, ["agent/issue-1"])
+            self.assertEqual(res["events"][0]["action"], "issue_exception")
+            self.assertIn("PR creation failed", res["events"][0]["error"])
+            self.assertIn((1, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+            self.assertIn((1, LABEL_IN_PROGRESS), gh.issue_labels_removed)
+            issue_comments = [body for kind, num, body in gh.comments if kind == "issue" and num == 1]
+            self.assertTrue(any("PR creation failed" in c for c in issue_comments))
+
+    def test_issue_set_commit_status_failure_escalates_and_clears_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            gh = FakeGitHub(issues=[{
+                "number": 2,
+                "title": "Fix bug",
+                "body": "Details",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/2",
+                "comments": [],
+            }])
+            gh.set_commit_status = mock.Mock(side_effect=RuntimeError("status API 500"))
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "fix: bug",
+                        "pr_body": "Fixed bug.",
+                        "summary": "Done",
+                    },
+                )
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir), state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(res["events"][0]["action"], "issue_exception")
+            self.assertIn((2, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+            self.assertIn((2, LABEL_IN_PROGRESS), gh.issue_labels_removed)
+
+    def test_issue_self_heal_not_ready_escalates_without_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":["pytest"]}'
+            )
+            gh = FakeGitHub(issues=[{
+                "number": 3,
+                "title": "Fix parser",
+                "body": "Details",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/3",
+                "comments": [],
+            }])
+            agy = FakeAgy(
+                dev_results=[
+                    AgyExecutionResult(
+                        ok=True,
+                        status="SUCCESS",
+                        structured_output={
+                            "ready": True,
+                            "pr_title": "fix: parser",
+                            "pr_body": "Initial fix.",
+                            "summary": "Initial fix",
+                        },
+                    ),
+                    AgyExecutionResult(
+                        ok=False,
+                        status="FAILED",
+                        error="agy crashed during self-heal",
+                        structured_output={},
+                    ),
+                ]
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            with mock.patch("agent_ci.orchestrator.run_local_checks", return_value=(False, "test failure")):
+                res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_calls, 2)
+            self.assertEqual(res["events"][0]["action"], "issue_needs_human")
+            self.assertIn("agy crashed during self-heal", res["events"][0]["reason"])
+            self.assertEqual(wt.pushed, [])
+            self.assertEqual(gh.created_prs, [])
+            self.assertIn((3, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+            self.assertIn((3, LABEL_IN_PROGRESS), gh.issue_labels_removed)
+
+    def test_issue_self_heal_success_falls_back_to_first_round_pr_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":["pytest"]}'
+            )
+            gh = FakeGitHub(issues=[{
+                "number": 4,
+                "title": "Improve cache",
+                "body": "Details",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/4",
+                "comments": [],
+            }])
+            agy = FakeAgy(
+                dev_results=[
+                    AgyExecutionResult(
+                        ok=True,
+                        status="SUCCESS",
+                        structured_output={
+                            "ready": True,
+                            "pr_title": "feat(cache): round 1 title",
+                            "pr_body": "Detailed round 1 description.",
+                            "summary": "Round 1 summary",
+                        },
+                    ),
+                    AgyExecutionResult(
+                        ok=True,
+                        status="SUCCESS",
+                        structured_output={
+                            "ready": True,
+                            "pr_title": "",
+                            "pr_body": "",
+                            "summary": "Fixed lint error",
+                        },
+                    ),
+                ]
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json", chain_review=False)
+            with mock.patch(
+                "agent_ci.orchestrator.run_local_checks",
+                side_effect=[(False, "lint error"), (True, "all green")],
+            ):
+                res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_calls, 2)
+            self.assertEqual(res["events"][0]["action"], "opened_pr")
+            self.assertEqual(len(gh.created_prs), 1)
+            self.assertEqual(gh.created_prs[0]["title"], "feat(cache): round 1 title")
+            self.assertIn("Detailed round 1 description.", gh.created_prs[0]["body"])
+
+    def test_fix_round_only_resolves_addressed_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            pr = {
+                "number": 11,
+                "title": "Fix threads",
+                "body": "Closes #11",
+                "url": "https://github.com/Irvingwangjr/demo/pull/11",
+                "headRefName": "agent/issue-11",
+                "headRefOid": "sha_before",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_before",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "FAILURE"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {
+                    "nodes": [
+                        {
+                            "id": "THREAD_1",
+                            "isResolved": False,
+                            "isOutdated": False,
+                            "path": "app.py",
+                            "line": 10,
+                            "comments": {"nodes": [{"author": {"login": "Irvingwangjr"}, "body": "Fix bug 1"}]},
+                        },
+                        {
+                            "id": "THREAD_2",
+                            "isResolved": False,
+                            "isOutdated": False,
+                            "path": "app.py",
+                            "line": 20,
+                            "comments": {"nodes": [{"author": {"login": "Irvingwangjr"}, "body": "Fix bug 2"}]},
+                        },
+                    ]
+                },
+            }
+            gh = FakeGitHub(prs=[pr])
+            wt = FakeWorktreeManager(repo_dir, head_sha="sha_before")
+
+            def advance_sha(_idx):
+                wt.head_sha = "sha_after"
+
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "fix: thread 1",
+                        "pr_body": "Addressed thread 1",
+                        "summary": "Fixed thread 1 only",
+                        "addressed_threads": ["THREAD_1", "THREAD_UNKNOWN"],
+                    },
+                ),
+                on_dev_call=advance_sha,
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(res["events"][0]["action"], "fixed")
+            self.assertEqual(gh.resolved_threads, ["THREAD_1"])
+
+    def test_fix_round_resolves_no_threads_when_addressed_threads_omitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            pr = {
+                "number": 12,
+                "title": "Fix without addressed_threads",
+                "body": "Closes #12",
+                "url": "https://github.com/Irvingwangjr/demo/pull/12",
+                "headRefName": "agent/issue-12",
+                "headRefOid": "sha_before",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_before",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "FAILURE"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {
+                    "nodes": [
+                        {
+                            "id": "THREAD_A",
+                            "isResolved": False,
+                            "isOutdated": False,
+                            "path": "app.py",
+                            "line": 5,
+                            "comments": {"nodes": [{"author": {"login": "Irvingwangjr"}, "body": "Please check"}]},
+                        },
+                    ]
+                },
+            }
+            gh = FakeGitHub(prs=[pr])
+            wt = FakeWorktreeManager(repo_dir, head_sha="sha_before")
+
+            def advance_sha(_idx):
+                wt.head_sha = "sha_after"
+
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "fix: partial",
+                        "pr_body": "Partial fix",
+                        "summary": "Partial fix",
+                    },
+                ),
+                on_dev_call=advance_sha,
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(res["events"][0]["action"], "fixed")
+            self.assertEqual(gh.resolved_threads, [])
+
+    def test_auto_merge_succeeds_same_tick_after_risk_gate_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"required_ci_checks":["ci-tests","agy/code-review","agy/risk-gate"],"high_risk_paths":[".github/workflows/*"]}'
+            )
+            pr = {
+                "number": 15,
+                "title": "Low-risk auto-merge on first tick",
+                "body": "Closes #15",
+                "url": "https://github.com/Irvingwangjr/demo/pull/15",
+                "headRefName": "agent/issue-15",
+                "headRefOid": "sha1515",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": [{"number": 15, "title": "Fix"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha1515",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        # Note: STATUS_RISK_GATE is intentionally MISSING on this tick
+                                        {"__typename": "CheckRun", "name": "ci-tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "SUCCESS"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            orch = Orchestrator(
+                gh=gh,
+                agy=FakeAgy(),
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha1515"),
+                state_file=repo_dir / "state.json",
+            )
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            status_map = {ctx: st for _, ctx, st, _ in gh.statuses}
+            self.assertEqual(status_map[STATUS_RISK_GATE], "success")
+            self.assertEqual(gh.merged_prs, [(15, "sha1515")])
+            self.assertIn((15, LABEL_IN_PROGRESS), gh.issue_labels_removed)
+            self.assertEqual(res["events"][0]["action"], "auto_merge")
 
 
 if __name__ == "__main__":

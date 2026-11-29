@@ -1,3 +1,4 @@
+import json
 import subprocess
 import unittest
 from unittest import mock
@@ -36,6 +37,61 @@ class TestGitHubClient(unittest.TestCase):
             out = gh.run_gh(["api", "user"], retry_transient=True)
             self.assertEqual(out, '{"ok":true}')
             self.assertEqual(mocked_run.call_count, 2)
+
+    def test_list_open_prs_paginates_across_multiple_pages(self):
+        gh = GitHubClient()
+        page1 = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "cursor-page-1"},
+                        "nodes": [{"number": 1}, {"number": 2}],
+                    }
+                }
+            }
+        }
+        page2 = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": "cursor-page-2"},
+                        "nodes": [{"number": 3}],
+                    }
+                }
+            }
+        }
+        proc1 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page1), stderr="")
+        proc2 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page2), stderr="")
+
+        with mock.patch("subprocess.run", side_effect=[proc1, proc2]) as mocked_run:
+            prs = gh.list_open_prs("Irvingwangjr/agent-ci")
+
+        self.assertEqual([p["number"] for p in prs], [1, 2, 3])
+        self.assertEqual(mocked_run.call_count, 2)
+        first_cmd = mocked_run.call_args_list[0].args[0]
+        second_cmd = mocked_run.call_args_list[1].args[0]
+        self.assertNotIn("endCursor=cursor-page-1", first_cmd)
+        self.assertIn("endCursor=cursor-page-1", second_cmd)
+
+    def test_list_open_prs_stops_on_repeated_cursor(self):
+        gh = GitHubClient()
+        loop_page = {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "stuck-cursor"},
+                        "nodes": [{"number": 42}],
+                    }
+                }
+            }
+        }
+        proc = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(loop_page), stderr="")
+
+        with mock.patch("subprocess.run", side_effect=[proc, proc]) as mocked_run:
+            prs = gh.list_open_prs("Irvingwangjr/agent-ci")
+
+        self.assertEqual(mocked_run.call_count, 2)
+        self.assertEqual([p["number"] for p in prs], [42])
 
 
 if __name__ == "__main__":
