@@ -119,21 +119,22 @@ def cmd_run_once(args: argparse.Namespace) -> int:
 def cmd_poll(args: argparse.Namespace) -> int:
     interval = max(15, int(args.interval))
     print(f"[agent-ci] Starting foreground poll loop every {interval}s...", flush=True)
-    while True:
-        try:
-            repos = load_watched_repos(Path(args.repos_file))
-            with host_lock(DEFAULT_LOCK_FILE) as acquired:
-                if acquired:
-                    orch = Orchestrator(dry_run=args.dry_run, chain_review=not args.no_chain_review)
-                    res = orch.run_once(repos, repo_filter=args.repo)
-                    if res["events"]:
-                        print(json.dumps(res, ensure_ascii=False), flush=True)
-        except KeyboardInterrupt:
-            print("\n[agent-ci] Stopped.", flush=True)
-            return 0
-        except Exception as exc:
-            print(f"[agent-ci] Poll error: {exc}", file=sys.stderr, flush=True)
-        time.sleep(interval)
+    try:
+        while True:
+            try:
+                repos = load_watched_repos(Path(args.repos_file))
+                with host_lock(DEFAULT_LOCK_FILE) as acquired:
+                    if acquired:
+                        orch = Orchestrator(dry_run=args.dry_run, chain_review=not args.no_chain_review)
+                        res = orch.run_once(repos, repo_filter=args.repo)
+                        if res["events"]:
+                            print(json.dumps(res, ensure_ascii=False), flush=True)
+            except Exception as exc:
+                print(f"[agent-ci] Poll error: {exc}", file=sys.stderr, flush=True)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n[agent-ci] Stopped.", flush=True)
+        return 0
 
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
