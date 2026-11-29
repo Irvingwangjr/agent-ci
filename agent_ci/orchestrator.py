@@ -665,7 +665,7 @@ class Orchestrator:
             reviewed_sha = (state.get("reviewed_sha") or {}).get(risk_key)
         needs_review = (
             reviewed_sha != head_sha
-            and checks.review_state not in {"SUCCESS", "FAILURE"}
+            and checks.review_state not in {"SUCCESS", "FAILURE", "ERROR"}
         )
         if needs_review:
             rev_event = self._run_auto_review(entry, cfg, pr, state)
@@ -675,6 +675,11 @@ class Orchestrator:
             elif rev_event.get("verdict") == "request_changes":
                 checks.states[STATUS_CODE_REVIEW] = "FAILURE"
                 checks.failed.append(STATUS_CODE_REVIEW)
+            elif rev_event.get("action") in {"review_error", "review_readonly_violation"}:
+                checks.states[STATUS_CODE_REVIEW] = "ERROR"
+                if STATUS_CODE_REVIEW not in checks.failed:
+                    checks.failed.append(STATUS_CODE_REVIEW)
+                labels.add(LABEL_NEEDS_HUMAN)
 
         # Hard stop if needs-human is set (no automated fixes, no auto-merge)
         if LABEL_NEEDS_HUMAN in labels:
@@ -805,6 +810,7 @@ class Orchestrator:
                     f"⚠️ Reviewer modified files inside read-only worktree on `{head_sha[:7]}`. "
                     f"Changes were discarded; added `{LABEL_NEEDS_HUMAN}`.",
                 )
+                state.setdefault("reviewed_sha", {})[pr_key] = head_sha
                 return {"repo": repo, "pr": pr_num, "action": "review_readonly_violation"}
 
         if not result.ok:
@@ -818,6 +824,7 @@ class Orchestrator:
                 f"⚠️ **AGY Code Review failed** on `{head_sha[:7]}`: `{result.error}`\n"
                 f"Added `{LABEL_NEEDS_HUMAN}`.",
             )
+            state.setdefault("reviewed_sha", {})[pr_key] = head_sha
             return {"repo": repo, "pr": pr_num, "action": "review_error", "error": result.error}
 
         verdict, review_body, inline_comments = format_review_submission(

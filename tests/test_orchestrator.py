@@ -876,6 +876,258 @@ class TestOrchestrator(unittest.TestCase):
             self.assertIn((15, LABEL_IN_PROGRESS), gh.issue_labels_removed)
             self.assertEqual(res["events"][0]["action"], "auto_merge")
 
+    def test_review_error_does_not_rerun_on_subsequent_ticks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            entry = WatchedRepo("Irvingwangjr/demo", repo_dir)
+            cfg = entry.load_repo_config()
+            pr = {
+                "number": 21,
+                "title": "PR with failing review",
+                "body": "Closes #21",
+                "url": "https://github.com/Irvingwangjr/demo/pull/21",
+                "headRefName": "agent/issue-21",
+                "headRefOid": "sha_err_1",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_err_1",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=False,
+                    status="FAILED",
+                    error="reviewer timed out",
+                    structured_output={},
+                )
+            )
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha_err_1"),
+                state_file=repo_dir / "state.json",
+            )
+            state: Dict[str, Any] = {}
+
+            events_1 = orch._process_pr(entry, cfg, pr, state)
+            events_2 = orch._process_pr(entry, cfg, pr, state)
+
+            self.assertEqual(agy.review_calls, 1)
+            pr_comments = [body for kind, num, body in gh.comments if kind == "pr" and num == 21]
+            self.assertEqual(len(pr_comments), 1)
+            self.assertIn("reviewer timed out", pr_comments[0])
+            self.assertEqual(state["reviewed_sha"]["Irvingwangjr/demo#PR21"], "sha_err_1")
+            self.assertEqual(events_1[0]["action"], "review_error")
+            self.assertEqual(events_2, [])
+            self.assertEqual(gh.pr_labels_added, [(21, LABEL_NEEDS_HUMAN)])
+            self.assertIn(("sha_err_1", STATUS_CODE_REVIEW, "error"), [(s, c, st) for s, c, st, _ in gh.statuses])
+
+    def test_review_readonly_violation_does_not_rerun_on_subsequent_ticks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            entry = WatchedRepo("Irvingwangjr/demo", repo_dir)
+            cfg = entry.load_repo_config()
+            pr = {
+                "number": 22,
+                "title": "PR with readonly violation",
+                "body": "Closes #22",
+                "url": "https://github.com/Irvingwangjr/demo/pull/22",
+                "headRefName": "agent/issue-22",
+                "headRefOid": "sha_ro_1",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_ro_1",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={"verdict": "approve", "summary": "ok", "blocking_issues": [], "nits": []},
+                )
+            )
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha_ro_1", dirty=True),
+                state_file=repo_dir / "state.json",
+            )
+            state: Dict[str, Any] = {}
+
+            events_1 = orch._process_pr(entry, cfg, pr, state)
+            events_2 = orch._process_pr(entry, cfg, pr, state)
+
+            self.assertEqual(agy.review_calls, 1)
+            pr_comments = [body for kind, num, body in gh.comments if kind == "pr" and num == 22]
+            self.assertEqual(len(pr_comments), 1)
+            self.assertEqual(state["reviewed_sha"]["Irvingwangjr/demo#PR22"], "sha_ro_1")
+            self.assertEqual(events_1[0]["action"], "review_readonly_violation")
+            self.assertEqual(events_2, [])
+
+    def test_review_error_status_skips_rerun_even_without_local_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            entry = WatchedRepo("Irvingwangjr/demo", repo_dir)
+            cfg = entry.load_repo_config()
+            pr = {
+                "number": 23,
+                "title": "PR already in review ERROR status",
+                "body": "Closes #23",
+                "url": "https://github.com/Irvingwangjr/demo/pull/23",
+                "headRefName": "agent/issue-23",
+                "headRefOid": "sha_err_status",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}, {"name": LABEL_NEEDS_HUMAN}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_err_status",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "ERROR"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=False,
+                    status="FAILED",
+                    error="should not be called",
+                    structured_output={},
+                )
+            )
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha_err_status"),
+                state_file=repo_dir / "state.json",
+            )
+
+            events = orch._process_pr(entry, cfg, pr, state={})
+
+            self.assertEqual(agy.review_calls, 0)
+            self.assertEqual(gh.comments, [])
+            self.assertEqual(events, [])
+
+    def test_review_retries_when_new_commit_pushed_after_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            entry = WatchedRepo("Irvingwangjr/demo", repo_dir)
+            cfg = entry.load_repo_config()
+            pr = {
+                "number": 24,
+                "title": "PR pushed new commit after review error",
+                "body": "Closes #24",
+                "url": "https://github.com/Irvingwangjr/demo/pull/24",
+                "headRefName": "agent/issue-24",
+                "headRefOid": "sha_old",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_READY}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha_old",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=False,
+                    status="FAILED",
+                    error="transient failure",
+                    structured_output={},
+                )
+            )
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha_old"),
+                state_file=repo_dir / "state.json",
+            )
+            state: Dict[str, Any] = {}
+
+            orch._process_pr(entry, cfg, pr, state)
+            self.assertEqual(agy.review_calls, 1)
+
+            # New commit pushed -> review should run again
+            pr["headRefOid"] = "sha_new"
+            pr["commits"]["nodes"][0]["commit"]["oid"] = "sha_new"
+            agy.review_result = AgyExecutionResult(
+                ok=True,
+                status="SUCCESS",
+                structured_output={"verdict": "approve", "summary": "LGTM", "blocking_issues": [], "nits": []},
+            )
+            events = orch._process_pr(entry, cfg, pr, state)
+
+            self.assertEqual(agy.review_calls, 2)
+            self.assertEqual(events[0]["action"], "reviewed")
+            self.assertEqual(events[0]["verdict"], "approve")
+            self.assertEqual(state["reviewed_sha"]["Irvingwangjr/demo#PR24"], "sha_new")
+
 
     def test_parallel_workers_process_multiple_issues_concurrently(self):
         import threading
