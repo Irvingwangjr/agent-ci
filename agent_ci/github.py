@@ -12,9 +12,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .config import REVIEW_ROUND_MARKER, STANDARD_LABELS
 
 PR_GRAPHQL = """
-query($owner: String!, $name: String!) {
+query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: OPEN, first: 20, after: $endCursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
       nodes {
         number
         title
@@ -28,7 +32,7 @@ query($owner: String!, $name: String!) {
         headRepository { nameWithOwner }
         author { login }
         labels(first: 20) { nodes { name } }
-        files(first: 100) { nodes { path } }
+        changedFiles
         closingIssuesReferences(first: 10) { nodes { number title } }
         comments(last: 50) {
           nodes {
@@ -207,14 +211,93 @@ class GitHubClient:
 
     def list_open_prs(self, repo: str) -> List[Dict[str, Any]]:
         owner, name = repo.split("/", 1)
-        out = self.run_gh([
-            "api", "graphql",
-            "-f", f"query={PR_GRAPHQL}",
-            "-f", f"owner={owner}",
-            "-f", f"name={name}",
-        ], retry_transient=True)
-        data = json.loads(out)
-        return data["data"]["repository"]["pullRequests"]["nodes"]
+        all_prs: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
+        seen_numbers: Set[int] = set()
+        while True:
+            args = [
+                "api", "graphql",
+                "-f", f"query={PR_GRAPHQL}",
+                "-f", f"owner={owner}",
+                "-f", f"name={name}",
+            ]
+            if cursor:
+                args.extend(["-f", f"endCursor={cursor}"])
+            out = self.run_gh(args, retry_transient=True)
+            data = json.loads(out)
+            pr_conn = data["data"]["repository"]["pullRequests"]
+            for node in pr_conn.get("nodes") or []:
+                num = node.get("number")
+                if num is not None:
+                    if num in seen_numbers:
+                        continue
+                    seen_numbers.add(num)
+                all_prs.append(node)
+            page_info = pr_conn.get("pageInfo") or {}
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return all_prs
+
+    def list_pr_files(
+        self,
+        repo: str,
+        pr_number: int,
+        expected_count: Optional[int] = None,
+    ) -> List[str]:
+        """Fetch all changed file paths for a PR via REST pagination, including rename old paths.
+
+        Raises RuntimeError on any API error, malformed payload, or incomplete/truncated list.
+        """
+        paths: List[str] = []
+        seen_paths: Set[str] = set()
+        entry_count = 0
+        page = 1
+        per_page = 100
+        max_pages = 30  # GitHub REST /pulls/{n}/files caps at 3000 files
+
+        while True:
+            if page > max_pages:
+                raise RuntimeError(
+                    f"PR #{pr_number} file list exceeded REST pagination limit ({max_pages * per_page} files)"
+                )
+            out = self.run_gh(
+                ["api", f"repos/{repo}/pulls/{pr_number}/files?per_page={per_page}&page={page}"],
+                retry_transient=True,
+            )
+            try:
+                items = json.loads(out)
+            except Exception as exc:
+                raise RuntimeError(f"Failed to parse PR #{pr_number} files page {page}: {exc}") from exc
+
+            if not isinstance(items, list):
+                raise RuntimeError(f"Unexpected PR #{pr_number} files response type: {type(items).__name__}")
+
+            for item in items:
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"Unexpected PR #{pr_number} file entry: {type(item).__name__}")
+                entry_count += 1
+                filename = item.get("filename")
+                prev_filename = item.get("previous_filename")
+                if not isinstance(filename, str) or not filename.strip():
+                    raise RuntimeError(f"PR #{pr_number} file entry missing valid filename")
+                for candidate in (prev_filename, filename):
+                    if isinstance(candidate, str) and candidate.strip() and candidate not in seen_paths:
+                        seen_paths.add(candidate)
+                        paths.append(candidate)
+
+            if len(items) < per_page:
+                break
+            page += 1
+
+        if expected_count is not None and entry_count < expected_count:
+            raise RuntimeError(
+                f"PR #{pr_number} file list incomplete: fetched {entry_count}, expected {expected_count}"
+            )
+        return paths
 
     def get_pr_diff(self, repo: str, pr_number: int) -> str:
         return self.run_gh(["pr", "diff", str(pr_number), "--repo", repo], retry_transient=True)
