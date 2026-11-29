@@ -509,10 +509,13 @@ class Orchestrator:
         pr_num = pr["number"]
         head_sha = pr.get("headRefOid") or ""
         head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner") or "")
+        pr_author = ((pr.get("author") or {}).get("login") or "")
         labels = {l["name"] for l in (pr.get("labels") or {}).get("nodes") or []}
         events: List[Dict[str, Any]] = []
 
-        # Security: strictly ignore fork PRs, drafts, and unmanaged PRs
+        # Security: strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
+        if pr_author not in cfg.allowed_actors:
+            return events
         if head_repo and head_repo.lower() != repo.lower():
             return events
         if pr.get("isDraft"):
@@ -521,44 +524,84 @@ class Orchestrator:
             return events
 
         checks = summarize_status_rollup(pr)
-        pr_files = [f["path"] for f in (pr.get("files") or {}).get("nodes") or []]
-        high_risk_hits = match_high_risk_files(pr_files, cfg.high_risk_paths)
+        expected_files = pr.get("changedFiles")
+        risk_fetch_error: Optional[str] = None
+        try:
+            pr_files = self.gh.list_pr_files(
+                repo,
+                pr_num,
+                expected_count=expected_files if isinstance(expected_files, int) else None,
+            )
+            high_risk_hits = match_high_risk_files(pr_files, cfg.high_risk_paths)
+        except Exception as exc:
+            risk_fetch_error = str(exc)
+            high_risk_hits = []
 
-        # 1. Deterministic High-Risk Gate
+        is_high_risk = bool(high_risk_hits) or (risk_fetch_error is not None)
+
+        # 1. Deterministic High-Risk Gate (fail closed if complete file list cannot be fetched)
         risk_key = f"{repo}#PR{pr_num}"
         risk_state_map = state.setdefault("risk_checked_sha", {})
         if risk_state_map.get(risk_key) != head_sha or checks.risk_state == "MISSING":
             if not self.dry_run:
-                if high_risk_hits:
+                if is_high_risk:
+                    risk_desc = (
+                        "Risk gate failed closed: could not fetch complete PR file list"
+                        if risk_fetch_error is not None
+                        else f"High-risk files touched ({len(high_risk_hits)}) — requires human approval"
+                    )
                     self.gh.set_commit_status(
                         repo, head_sha, STATUS_RISK_GATE, "failure",
-                        f"High-risk files touched ({len(high_risk_hits)}) — requires human approval",
+                        risk_desc,
                     )
+                    checks.states[STATUS_RISK_GATE] = "FAILURE"
+                    if STATUS_RISK_GATE in checks.pending:
+                        checks.pending.remove(STATUS_RISK_GATE)
+                    if STATUS_RISK_GATE not in checks.failed:
+                        checks.failed.append(STATUS_RISK_GATE)
                 else:
                     self.gh.set_commit_status(
                         repo, head_sha, STATUS_RISK_GATE, "success",
                         "Low-risk diff — no protected paths modified",
                     )
+                    checks.states[STATUS_RISK_GATE] = "SUCCESS"
+                    if STATUS_RISK_GATE in checks.pending:
+                        checks.pending.remove(STATUS_RISK_GATE)
+                    if STATUS_RISK_GATE in checks.failed:
+                        checks.failed.remove(STATUS_RISK_GATE)
                 risk_state_map[risk_key] = head_sha
-            if high_risk_hits and LABEL_NEEDS_HUMAN not in labels:
-                events.append({
+            if is_high_risk and LABEL_NEEDS_HUMAN not in labels:
+                risk_event: Dict[str, Any] = {
                     "repo": repo,
                     "pr": pr_num,
                     "action": "risk_escalate",
                     "high_risk_files": high_risk_hits,
-                })
+                }
+                if risk_fetch_error is not None:
+                    risk_event["error"] = risk_fetch_error
+                events.append(risk_event)
                 if not self.dry_run:
                     self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
                     if LABEL_AUTO_MERGE in labels:
                         self.gh.remove_pr_label(repo, pr_num, LABEL_AUTO_MERGE)
-                    files_md = "\n".join(f"- `{p}`" for p in high_risk_hits)
-                    self.gh.comment_pr(
-                        repo,
-                        pr_num,
-                        f"🛑 **High-Risk Gate Triggered** (commit `{head_sha[:7]}`)\n\n"
-                        f"This PR modifies protected paths and will **NOT** auto-merge:\n{files_md}\n\n"
-                        f"Added `{LABEL_NEEDS_HUMAN}` for manual review and merge.",
-                    )
+                    if risk_fetch_error is not None:
+                        self.gh.comment_pr(
+                            repo,
+                            pr_num,
+                            f"🛑 **High-Risk Gate Failed Closed** (commit `{head_sha[:7]}`)\n\n"
+                            f"Could not fetch the complete PR file list (`{risk_fetch_error}`). "
+                            f"Treating this PR as high-risk — it will **NOT** auto-merge.\n\n"
+                            f"Added `{LABEL_NEEDS_HUMAN}` for manual review and merge.",
+                        )
+                    else:
+                        files_md = "\n".join(f"- `{p}`" for p in high_risk_hits)
+                        self.gh.comment_pr(
+                            repo,
+                            pr_num,
+                            f"🛑 **High-Risk Gate Triggered** (commit `{head_sha[:7]}`)\n\n"
+                            f"This PR modifies protected paths and will **NOT** auto-merge:\n{files_md}\n\n"
+                            f"Added `{LABEL_NEEDS_HUMAN}` for manual review and merge.",
+                        )
                 labels.add(LABEL_NEEDS_HUMAN)
                 labels.discard(LABEL_AUTO_MERGE)
 
@@ -567,7 +610,7 @@ class Orchestrator:
         reviewed_map = state.setdefault("reviewed_sha", {})
         needs_review = (
             reviewed_map.get(risk_key) != head_sha
-            and checks.review_state not in {"SUCCESS", "FAILURE"}
+            and checks.review_state not in {"SUCCESS", "FAILURE", "ERROR"}
         )
         if needs_review:
             rev_event = self._run_auto_review(entry, cfg, pr, state)
@@ -577,6 +620,11 @@ class Orchestrator:
             elif rev_event.get("verdict") == "request_changes":
                 checks.states[STATUS_CODE_REVIEW] = "FAILURE"
                 checks.failed.append(STATUS_CODE_REVIEW)
+            elif rev_event.get("action") in {"review_error", "review_readonly_violation"}:
+                checks.states[STATUS_CODE_REVIEW] = "ERROR"
+                if STATUS_CODE_REVIEW not in checks.failed:
+                    checks.failed.append(STATUS_CODE_REVIEW)
+                labels.add(LABEL_NEEDS_HUMAN)
 
         # Hard stop if needs-human is set (no automated fixes, no auto-merge)
         if LABEL_NEEDS_HUMAN in labels:
@@ -602,7 +650,7 @@ class Orchestrator:
             return events
 
         # 3. Graded Auto-Merge (ONLY when agent:auto-merge is set and EVERY gate is green)
-        if LABEL_AUTO_MERGE in labels and not high_risk_hits:
+        if LABEL_AUTO_MERGE in labels and not is_high_risk:
             all_required_green = all(
                 checks.states.get(req) == "SUCCESS" for req in cfg.required_ci_checks
             )
@@ -631,6 +679,7 @@ class Orchestrator:
         pr: Dict[str, Any],
         cfg: RepoConfig,
     ) -> List[Dict[str, Any]]:
+        trusted_authors = cfg.allowed_actors | cfg.trusted_bots
         unresolved: List[Dict[str, Any]] = []
         for th in (pr.get("reviewThreads") or {}).get("nodes") or []:
             if th.get("isResolved") or th.get("isOutdated"):
@@ -638,19 +687,20 @@ class Orchestrator:
             comments = (th.get("comments") or {}).get("nodes") or []
             if not comments:
                 continue
-            authors = [((c.get("author") or {}).get("login") or "") for c in comments]
-            if any(a in cfg.allowed_actors or a.lower().endswith("[bot]") for a in authors):
+            trusted_comments = [
+                {
+                    "author": (c.get("author") or {}).get("login"),
+                    "body": (c.get("body") or "")[:800],
+                }
+                for c in comments
+                if ((c.get("author") or {}).get("login") or "") in trusted_authors
+            ]
+            if trusted_comments:
                 unresolved.append({
                     "thread_id": th["id"],
                     "path": th.get("path"),
                     "line": th.get("line"),
-                    "comments": [
-                        {
-                            "author": (c.get("author") or {}).get("login"),
-                            "body": (c.get("body") or "")[:800],
-                        }
-                        for c in comments
-                    ],
+                    "comments": trusted_comments,
                 })
         return unresolved
 
@@ -707,6 +757,7 @@ class Orchestrator:
                     f"⚠️ Reviewer modified files inside read-only worktree on `{head_sha[:7]}`. "
                     f"Changes were discarded; added `{LABEL_NEEDS_HUMAN}`.",
                 )
+                state.setdefault("reviewed_sha", {})[pr_key] = head_sha
                 return {"repo": repo, "pr": pr_num, "action": "review_readonly_violation"}
 
         if not result.ok:
@@ -720,6 +771,7 @@ class Orchestrator:
                 f"⚠️ **AGY Code Review failed** on `{head_sha[:7]}`: `{result.error}`\n"
                 f"Added `{LABEL_NEEDS_HUMAN}`.",
             )
+            state.setdefault("reviewed_sha", {})[pr_key] = head_sha
             return {"repo": repo, "pr": pr_num, "action": "review_error", "error": result.error}
 
         verdict, review_body, inline_comments = format_review_submission(
@@ -870,11 +922,18 @@ class Orchestrator:
             repo, pr_num,
             f"🔧 **AGY Dev Fix Round {next_round}/{cfg.max_rounds}** pushed `{after_sha[:7]}`\n\n{summary_text}",
         )
+        raw_addressed = res.structured_output.get("addressed_threads")
+        addressed_ids = (
+            {tid for tid in raw_addressed if isinstance(tid, str) and tid}
+            if isinstance(raw_addressed, list)
+            else set()
+        )
         for th in unresolved:
-            self.gh.reply_and_resolve_thread(
-                th["thread_id"],
-                f"Fixed in commit `{after_sha[:7]}` (round {next_round}).",
-            )
+            if th["thread_id"] in addressed_ids:
+                self.gh.reply_and_resolve_thread(
+                    th["thread_id"],
+                    f"Fixed in commit `{after_sha[:7]}` (round {next_round}).",
+                )
 
         return {
             "repo": repo,
@@ -948,10 +1007,11 @@ class Orchestrator:
                     model=cfg.dev_model,
                     timeout_seconds=cfg.dev_timeout_seconds,
                 )
-                if not res.ok or not res.structured_output.get("ready"):
+                first_output = dict(res.structured_output or {})
+                if not res.ok or not first_output.get("ready"):
                     reason = (
-                        res.structured_output.get("needs_human_reason")
-                        or res.structured_output.get("summary")
+                        first_output.get("needs_human_reason")
+                        or first_output.get("summary")
                         or res.error
                         or "Requirements unclear or execution failed."
                     )
@@ -965,6 +1025,7 @@ class Orchestrator:
                     )
                     return {"repo": repo, "issue": issue_num, "action": "issue_needs_human", "reason": reason}
 
+                final_output = first_output
                 checks_ok, checks_log = run_local_checks(
                     cfg.local_checks, wt, timeout_seconds=cfg.local_check_timeout_seconds
                 )
@@ -975,12 +1036,31 @@ class Orchestrator:
                         f"```\n{checks_log[-3000:]}\n```\n\n"
                         f"Fix the failure, re-run checks, and commit the fix cleanly."
                     )
-                    res = self.agy.run_dev(
+                    heal_res = self.agy.run_dev(
                         prompt=heal_prompt,
                         cwd=wt,
                         model=cfg.dev_model,
                         timeout_seconds=cfg.dev_timeout_seconds,
                     )
+                    heal_output = dict(heal_res.structured_output or {})
+                    if not heal_res.ok or not heal_output.get("ready"):
+                        reason = (
+                            heal_output.get("needs_human_reason")
+                            or heal_output.get("summary")
+                            or heal_res.error
+                            or "Self-heal attempt failed or marked not ready."
+                        )
+                        self.gh.add_issue_label(repo, issue_num, LABEL_NEEDS_HUMAN)
+                        self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
+                        self.gh.comment_issue(
+                            repo,
+                            issue_num,
+                            f"⚠️ **AGY Dev Agent 自愈重试未就绪，需要人工介入**：\n\n{reason}\n\n"
+                            f"已打 `{LABEL_NEEDS_HUMAN}` 标签。",
+                        )
+                        return {"repo": repo, "issue": issue_num, "action": "issue_needs_human", "reason": reason}
+
+                    final_output = heal_output
                     checks_ok, checks_log = run_local_checks(
                         cfg.local_checks, wt, timeout_seconds=cfg.local_check_timeout_seconds
                     )
@@ -1010,47 +1090,60 @@ class Orchestrator:
                 high_risk_hits = match_high_risk_files(changed_files, cfg.high_risk_paths)
                 self.worktrees.push_branch(wt, branch_name, force_with_lease=True)
 
+            pr_title = str(
+                final_output.get("pr_title")
+                or first_output.get("pr_title")
+                or f"feat: resolve #{issue_num} {issue['title']}"
+            )
+            pr_body_core = str(
+                final_output.get("pr_body")
+                or first_output.get("pr_body")
+                or final_output.get("summary")
+                or first_output.get("summary")
+                or ""
+            )
+            pr_labels = [LABEL_AUTO_MERGE if (is_auto_merge and not high_risk_hits) else LABEL_READY]
+            if high_risk_hits:
+                pr_labels.append(LABEL_NEEDS_HUMAN)
+
+            pr_body = (
+                f"Closes #{issue_num}\n\n"
+                f"{pr_body_core}\n\n"
+                f"---\n"
+                f"- **Dev Agent**: `agy --agent ci-dev --model {cfg.dev_model}`\n"
+                f"- **Local Checks**: PASS (`{len(cfg.local_checks)}` command(s))\n"
+                f"- **High-Risk Paths Touched**: `{len(high_risk_hits)}`\n"
+            )
+            pr_num, pr_url = self.gh.create_pr(
+                repo=repo,
+                base=cfg.default_branch,
+                head=branch_name,
+                title=pr_title,
+                body=pr_body,
+                labels=pr_labels,
+            )
+            self.gh.set_commit_status(
+                repo, head_sha, STATUS_LOCAL_QA, "success",
+                f"Local checks passed ({len(cfg.local_checks)} command(s))",
+            )
+            self.gh.comment_issue(
+                repo,
+                issue_num,
+                f"✅ 已提交分支 `{branch_name}` 并开启 PR #{pr_num}：{pr_url}\n"
+                f"接下来将自动进入独立只读 Code Review。",
+            )
+
         except Exception as exc:
             self.gh.add_issue_label(repo, issue_num, LABEL_NEEDS_HUMAN)
             self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
-            self.gh.comment_issue(
-                repo, issue_num,
-                f"❌ **AGY Dev Agent 执行异常**：`{exc}`\n已打 `{LABEL_NEEDS_HUMAN}` 标签。",
-            )
+            try:
+                self.gh.comment_issue(
+                    repo, issue_num,
+                    f"❌ **AGY Dev Agent 执行异常**：`{exc}`\n已打 `{LABEL_NEEDS_HUMAN}` 标签。",
+                )
+            except Exception:
+                pass
             return {"repo": repo, "issue": issue_num, "action": "issue_exception", "error": str(exc)}
-
-        pr_title = str(res.structured_output.get("pr_title") or f"feat: resolve #{issue_num} {issue['title']}")
-        pr_body_core = str(res.structured_output.get("pr_body") or res.structured_output.get("summary") or "")
-        pr_labels = [LABEL_AUTO_MERGE if (is_auto_merge and not high_risk_hits) else LABEL_READY]
-        if high_risk_hits:
-            pr_labels.append(LABEL_NEEDS_HUMAN)
-
-        pr_body = (
-            f"Closes #{issue_num}\n\n"
-            f"{pr_body_core}\n\n"
-            f"---\n"
-            f"- **Dev Agent**: `agy --agent ci-dev --model {cfg.dev_model}`\n"
-            f"- **Local Checks**: PASS (`{len(cfg.local_checks)}` command(s))\n"
-            f"- **High-Risk Paths Touched**: `{len(high_risk_hits)}`\n"
-        )
-        pr_num, pr_url = self.gh.create_pr(
-            repo=repo,
-            base=cfg.default_branch,
-            head=branch_name,
-            title=pr_title,
-            body=pr_body,
-            labels=pr_labels,
-        )
-        self.gh.set_commit_status(
-            repo, head_sha, STATUS_LOCAL_QA, "success",
-            f"Local checks passed ({len(cfg.local_checks)} command(s))",
-        )
-        self.gh.comment_issue(
-            repo,
-            issue_num,
-            f"✅ 已提交分支 `{branch_name}` 并开启 PR #{pr_num}：{pr_url}\n"
-            f"接下来将自动进入独立只读 Code Review。",
-        )
 
         event: Dict[str, Any] = {
             "repo": repo,
