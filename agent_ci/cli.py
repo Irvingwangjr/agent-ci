@@ -26,6 +26,11 @@ from .orchestrator import Orchestrator, host_lock
 GLOBAL_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"
 
 
+def cmd_version(_args: argparse.Namespace) -> int:
+    print(json.dumps({"version": __version__}))
+    return 0
+
+
 def cmd_install_agents(_args: argparse.Namespace) -> int:
     GLOBAL_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     installed = []
@@ -191,6 +196,9 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-ci", description="Portable GitHub Issue -> AGY Dev -> Review CI/CD")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ver = sub.add_parser("version", help="Print agent-ci version as JSON")
+    p_ver.set_defaults(func=cmd_version)
 
     p_doc = sub.add_parser("doctor", help="Check gh, agy, git, custom agents, and watched repos")
     p_doc.set_defaults(func=cmd_doctor)
