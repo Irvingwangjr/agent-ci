@@ -137,6 +137,20 @@ def cmd_poll(args: argparse.Namespace) -> int:
         return 0
 
 
+def render_caller_workflow(template_text: str, control_repo: str, control_ref: str) -> str:
+    repo = control_repo.strip()
+    ref = control_ref.strip()
+    if not repo or "/" not in repo or any(ch.isspace() for ch in repo):
+        raise ValueError(f"Invalid control_repo: {control_repo!r}")
+    if not ref or any(ch.isspace() for ch in ref):
+        raise ValueError(f"Invalid control_ref: {control_ref!r}")
+    return (
+        template_text
+        .replace("{{CONTROL_REPO}}", repo)
+        .replace("{{CONTROL_REF}}", ref)
+    )
+
+
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     local_path = Path(args.local_path).expanduser().resolve()
     if not local_path.exists():
@@ -149,17 +163,34 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         print(f"[ERROR] Unsupported stack '{stack}'. Expected template: {tpl_cfg}", file=sys.stderr)
         return 1
 
+    caller_tpl = TEMPLATES_DIR / "caller-agent-ci.yml"
+    try:
+        rendered_caller = render_caller_workflow(
+            caller_tpl.read_text(encoding="utf-8"),
+            args.control_repo,
+            args.control_ref,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    control_ref = args.control_ref.strip()
+    if control_ref in {"main", "master"}:
+        print(
+            f"[WARNING] --control-ref is set to mutable branch '{control_ref}'. "
+            "Pin to an immutable release tag (e.g. v0.1.0) or full 40-char commit SHA for production repos.",
+            file=sys.stderr,
+        )
+
     dst_cfg = local_path / ".agent-ci.json"
     if not dst_cfg.exists() or args.force:
         shutil.copy2(tpl_cfg, dst_cfg)
 
-    caller_tpl = TEMPLATES_DIR / "caller-agent-ci.yml"
     wf_dir = local_path / ".github" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
     dst_wf = wf_dir / "agent-ci-risk-gate.yml"
     if not dst_wf.exists() or args.force:
-        content = caller_tpl.read_text(encoding="utf-8").replace("{{CONTROL_REPO}}", args.control_repo)
-        dst_wf.write_text(content, encoding="utf-8")
+        dst_wf.write_text(rendered_caller, encoding="utf-8")
 
     gh = GitHubClient()
     gh.ensure_labels(args.repo)
@@ -185,6 +216,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         "repo": args.repo,
         "local_path": str(local_path),
         "stack": stack,
+        "control_ref": control_ref,
         "config_file": str(dst_cfg),
         "workflow_file": str(dst_wf),
         "labels_synced": True,
@@ -230,6 +262,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--local-path", required=True, help="Local git checkout path")
     p_boot.add_argument("--stack", required=True, choices=["ios", "node-xhs", "go", "python"])
     p_boot.add_argument("--control-repo", default="Irvingwangjr/agent-ci")
+    p_boot.add_argument(
+        "--control-ref",
+        default="main",
+        help="Git ref (recommended: release tag or full 40-char commit SHA) for reusable workflow",
+    )
     p_boot.add_argument("--allowed-actors", nargs="+", default=["Irvingwangjr"])
     p_boot.add_argument("--apply-protection", action="store_true", help="Lock main branch protection (Public/Pro repos)")
     p_boot.add_argument("--force", action="store_true", help="Overwrite existing .agent-ci.json and caller workflow")
