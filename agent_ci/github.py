@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import REVIEW_ROUND_MARKER, STANDARD_LABELS
@@ -140,16 +142,27 @@ def parse_diff_valid_lines(diff_text: str) -> Dict[str, Set[int]]:
 class GitHubClient:
     """Thin wrapper over `gh` CLI for GitHub Issues, PRs, Reviews, Statuses, and Merging."""
 
-    def run_gh(self, args: List[str], input_data: Optional[str] = None, check: bool = True) -> str:
-        proc = subprocess.run(
-            ["gh"] + args,
-            input=input_data,
-            text=True,
-            capture_output=True,
-        )
-        if check and proc.returncode != 0:
-            raise RuntimeError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
-        return proc.stdout
+    def run_gh(self, args: List[str], input_data: Optional[str] = None, check: bool = True, retries: int = 3) -> str:
+        transient_tokens = ("502", "503", "504", "gateway timeout", "connection reset", "eof", "timed out")
+        last_proc = None
+        for attempt in range(retries):
+            proc = subprocess.run(
+                ["gh"] + args,
+                input=input_data,
+                text=True,
+                capture_output=True,
+            )
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc.stdout
+            err_low = proc.stderr.lower()
+            if attempt < retries - 1 and any(tok in err_low for tok in transient_tokens):
+                time.sleep(2 * (attempt + 1))
+                continue
+            break
+        if check and last_proc is not None and last_proc.returncode != 0:
+            raise RuntimeError(f"gh {' '.join(args)} failed: {last_proc.stderr.strip()}")
+        return last_proc.stdout if last_proc is not None else ""
 
     def get_authenticated_user(self) -> str:
         out = self.run_gh(["api", "user", "--jq", ".login"])
@@ -216,11 +229,15 @@ class GitHubClient:
         return combined[-max_chars:]
 
     def add_issue_label(self, repo: str, issue_number: int, label: str) -> None:
-        self.run_gh(["issue", "edit", str(issue_number), "--repo", repo, "--add-label", label])
+        self.run_gh(
+            ["api", "-X", "POST", f"repos/{repo}/issues/{issue_number}/labels", "--input", "-"],
+            input_data=json.dumps({"labels": [label]}),
+        )
 
     def remove_issue_label(self, repo: str, issue_number: int, label: str) -> None:
+        encoded = urllib.parse.quote(label, safe="")
         self.run_gh(
-            ["issue", "edit", str(issue_number), "--repo", repo, "--remove-label", label],
+            ["api", "-X", "DELETE", f"repos/{repo}/issues/{issue_number}/labels/{encoded}"],
             check=False,
         )
 
@@ -244,21 +261,19 @@ class GitHubClient:
             "--title", title,
             "--body", body,
         ]
-        for lbl in labels or []:
-            args.extend(["--label", lbl])
         url = self.run_gh(args).strip().splitlines()[-1].strip()
         m = re.search(r"/pull/(\d+)$", url)
         pr_num = int(m.group(1)) if m else 0
+        if pr_num and labels:
+            for lbl in labels:
+                self.add_pr_label(repo, pr_num, lbl)
         return pr_num, url
 
     def add_pr_label(self, repo: str, pr_number: int, label: str) -> None:
-        self.run_gh(["pr", "edit", str(pr_number), "--repo", repo, "--add-label", label])
+        self.add_issue_label(repo, pr_number, label)
 
     def remove_pr_label(self, repo: str, pr_number: int, label: str) -> None:
-        self.run_gh(
-            ["pr", "edit", str(pr_number), "--repo", repo, "--remove-label", label],
-            check=False,
-        )
+        self.remove_issue_label(repo, pr_number, label)
 
     def comment_pr(self, repo: str, pr_number: int, body: str) -> None:
         self.run_gh(["pr", "comment", str(pr_number), "--repo", repo, "--body", body])

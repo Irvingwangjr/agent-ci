@@ -45,6 +45,47 @@ def resolve_agy_binary(explicit: Optional[str] = None) -> str:
     )
 
 
+def _extract_json_object_from_text(text: str) -> Dict[str, Any]:
+    """Extract a JSON object from raw response text, including markdown ```json fences."""
+    s = text.strip()
+    if not s:
+        return {}
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Prefer the last fenced ```json ... ``` or ``` ... ``` block
+    import re
+    fenced = re.findall(r"```(?:json)?\s*\n(.*?)```", s, flags=re.DOTALL | re.IGNORECASE)
+    for block in reversed(fenced):
+        try:
+            parsed = json.loads(block.strip())
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    # Fallback: scan for JSON object substrings using raw_decode, returning the last valid dict
+    decoder = json.JSONDecoder()
+    last_dict: Dict[str, Any] = {}
+    idx = 0
+    while idx < len(s):
+        brace = s.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(s, brace)
+            if isinstance(obj, dict):
+                last_dict = obj
+            idx = end
+        except json.JSONDecodeError:
+            idx = brace + 1
+    return last_dict
+
+
 def _extract_json_envelope(stdout: str) -> Dict[str, Any]:
     text = stdout.strip()
     if not text:
@@ -160,13 +201,8 @@ class AgyRunner:
         status = str(envelope.get("status") or ("SUCCESS" if proc.returncode == 0 else "ERROR"))
         structured = envelope.get("structured_output")
         raw_resp = str(envelope.get("response") or "")
-        if not isinstance(structured, dict) and raw_resp.strip():
-            try:
-                parsed = json.loads(raw_resp)
-                if isinstance(parsed, dict):
-                    structured = parsed
-            except json.JSONDecodeError:
-                structured = {}
+        if not isinstance(structured, dict) or not structured:
+            structured = _extract_json_object_from_text(raw_resp)
 
         ok = status.upper() == "SUCCESS" and isinstance(structured, dict) and bool(structured)
         err = str(envelope.get("error") or "")

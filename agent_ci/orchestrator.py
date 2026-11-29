@@ -277,7 +277,13 @@ def format_review_submission(
             "",
         ])
         for n in nits:
-            lines.append(f"- {n}")
+            if isinstance(n, dict):
+                loc = f"`{n.get('path', '')}:{n.get('line', '')}` " if n.get("path") else ""
+                title = n.get("title") or ""
+                fix = n.get("fix") or n.get("body") or ""
+                lines.append(f"- {loc}**{title}**: {fix}" if title else f"- {loc}{fix}")
+            else:
+                lines.append(f"- {n}")
         lines.extend(["", "</details>"])
 
     return verdict, "\n".join(lines), inline_comments

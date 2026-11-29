@@ -54,7 +54,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", base_branch], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=repo_path)
         # Reset local branch if a stale failed attempt left it behind
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
@@ -77,7 +77,7 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-fix-{_slug(branch_name)}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", branch_name], cwd=repo_path)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch_name], cwd=repo_path)
         run_git(["branch", "-D", branch_name], cwd=repo_path, check=False)
         run_git(
             ["worktree", "add", "-b", branch_name, str(wt_path), f"origin/{branch_name}"],
@@ -100,8 +100,8 @@ class WorktreeManager:
         wt_path = self.root / f"{_slug(repo_slug)}-review-{commit_sha[:10]}"
         self._cleanup(repo_path, wt_path)
 
-        run_git(["fetch", "origin", head_branch], cwd=repo_path, check=False)
-        run_git(["fetch", "origin", commit_sha], cwd=repo_path, check=False)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", head_branch], cwd=repo_path, check=False)
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", commit_sha], cwd=repo_path, check=False)
         run_git(["worktree", "add", "--detach", str(wt_path), commit_sha], cwd=repo_path)
         try:
             yield wt_path
@@ -124,9 +124,9 @@ class WorktreeManager:
 
     @staticmethod
     def push_branch(wt_path: Path, branch_name: str, force_with_lease: bool = False) -> None:
-        args = ["push", "-u", "origin", branch_name]
+        args = ["-c", "http.version=HTTP/1.1", "push", "-u", "origin", branch_name]
         if force_with_lease:
-            args.insert(1, "--force-with-lease")
+            args.insert(3, "--force-with-lease")
         run_git(args, cwd=wt_path)
 
     @staticmethod
