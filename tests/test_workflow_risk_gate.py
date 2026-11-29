@@ -61,6 +61,8 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
         labels_stdout: str = "[]",
         files_exit_code: int = 0,
         label_write_exit_code: int = 0,
+        pr_meta_stdout: str | None = None,
+        pr_meta_exit_code: int = 0,
     ):
         bare = tmp_path / "origin.git"
         bare.mkdir()
@@ -91,6 +93,23 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
             capture_output=True,
         )
 
+        if pr_meta_stdout is None:
+            inferred_count = 0
+            decoder = json.JSONDecoder()
+            idx = 0
+            while idx < len(files_stdout):
+                while idx < len(files_stdout) and files_stdout[idx].isspace():
+                    idx += 1
+                if idx >= len(files_stdout):
+                    break
+                try:
+                    page, idx = decoder.raw_decode(files_stdout, idx)
+                except ValueError:
+                    break
+                if isinstance(page, list):
+                    inferred_count += len(page)
+            pr_meta_stdout = json.dumps({"changed_files": inferred_count})
+
         # Build mock `gh` executable
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
@@ -98,6 +117,8 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
         mock_cfg = tmp_path / "gh_mock.json"
         mock_cfg.write_text(
             json.dumps({
+                "pr_meta_stdout": pr_meta_stdout,
+                "pr_meta_exit_code": pr_meta_exit_code,
                 "files_stdout": files_stdout,
                 "labels_stdout": labels_stdout,
                 "files_exit_code": files_exit_code,
@@ -122,6 +143,12 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
             "        sys.stderr.write('mock gh files error\\n')\n"
             "        sys.exit(cfg['files_exit_code'])\n"
             "    sys.stdout.write(cfg['files_stdout'])\n"
+            "    sys.exit(0)\n"
+            "if '/pulls/' in joined and '/files' not in joined:\n"
+            "    if cfg['pr_meta_exit_code'] != 0:\n"
+            "        sys.stderr.write('mock gh pr meta error\\n')\n"
+            "        sys.exit(cfg['pr_meta_exit_code'])\n"
+            "    sys.stdout.write(cfg['pr_meta_stdout'])\n"
             "    sys.exit(0)\n"
             "if '/labels' in joined and '-X' not in args:\n"
             "    sys.stdout.write(cfg['labels_stdout'])\n"
@@ -187,8 +214,9 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("Low-risk diff", proc.stdout)
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(calls), 1)
-            self.assertIn("--paginate", calls[0]["args"])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["args"], ["api", "repos/Irvingwangjr/demo/pulls/42"])
+            self.assertIn("--paginate", calls[1]["args"])
 
     def test_high_risk_pr_blocks_with_exit_one_and_updates_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -331,6 +359,132 @@ class TestReusableRiskGateWorkflow(unittest.TestCase):
             proc = self._run_gate(work, bin_dir, {})
             self.assertEqual(proc.returncode, 1)
             self.assertIn("failed closed", proc.stderr)
+
+    def test_pr_reaching_3000_changed_files_fails_closed_and_updates_labels(self):
+        for reported_count in (3000, 3005):
+            with self.subTest(changed_files=reported_count):
+                with tempfile.TemporaryDirectory() as tmp:
+                    work, bin_dir, log_file = self._setup_repo_and_mock_gh(
+                        Path(tmp),
+                        base_config=json.dumps({"high_risk_paths": [".github/workflows/*", ".agent-ci.json"]}),
+                        pr_config=None,
+                        files_stdout="[]",
+                        labels_stdout=json.dumps([{"name": "agent:auto-merge"}]),
+                        pr_meta_stdout=json.dumps({"changed_files": reported_count}),
+                    )
+                    proc = self._run_gate(work, bin_dir, {})
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("::error::", proc.stdout)
+                    self.assertIn("3000", proc.stdout)
+
+                    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+                    # Should fail before paginating /files
+                    self.assertFalse(any("/files" in " ".join(c["args"]) for c in calls))
+                    post_calls = [c for c in calls if "POST" in c["args"]]
+                    del_calls = [c for c in calls if "DELETE" in c["args"]]
+                    self.assertEqual(len(post_calls), 1)
+                    self.assertEqual(json.loads(post_calls[0]["stdin"]), {"labels": ["needs-human"]})
+                    self.assertEqual(len(del_calls), 1)
+                    self.assertIn("agent%3Aauto-merge", " ".join(del_calls[0]["args"]))
+
+    def test_paginated_files_hitting_3000_entries_fails_closed_even_if_meta_stale(self):
+        pages = "".join(
+            json.dumps([{"filename": f"!/filler_{p:02d}_{i:02d}.txt", "status": "added"} for i in range(100)])
+            for p in range(30)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, log_file = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*", ".agent-ci.json"]}),
+                pr_config=None,
+                files_stdout=pages,
+                labels_stdout=json.dumps([{"name": "agent:auto-merge"}]),
+                pr_meta_stdout=json.dumps({"changed_files": 2999}),
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("::error::", proc.stdout)
+            self.assertIn("3000", proc.stdout)
+
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+            post_calls = [c for c in calls if "POST" in c["args"]]
+            del_calls = [c for c in calls if "DELETE" in c["args"]]
+            self.assertEqual(len(post_calls), 1)
+            self.assertEqual(len(del_calls), 1)
+
+    def test_incomplete_file_listing_below_changed_files_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, _ = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*"]}),
+                pr_config=None,
+                files_stdout=json.dumps([{"filename": f"src/f_{i}.py"} for i in range(5)]),
+                pr_meta_stdout=json.dumps({"changed_files": 12}),
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Incomplete PR file listing", proc.stderr)
+
+    def test_2999_benign_files_and_renamed_entries_below_limit_pass(self):
+        # 1600 renamed benign files produce 3200 paths across 1600 entries (< 3000 API limit)
+        renamed_entries = [
+            {
+                "filename": f"docs/new_{i}.md",
+                "previous_filename": f"docs/old_{i}.md",
+                "status": "renamed",
+            }
+            for i in range(1600)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, _ = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*", ".agent-ci.json"]}),
+                pr_config=None,
+                files_stdout=json.dumps(renamed_entries),
+                pr_meta_stdout=json.dumps({"changed_files": 1600}),
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Low-risk diff", proc.stdout)
+
+        # Boundary: 2999 benign entries (< 3000) still pass
+        entries_2999 = [{"filename": f"src/f_{i}.py", "status": "modified"} for i in range(2999)]
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, _ = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*", ".agent-ci.json"]}),
+                pr_config=None,
+                files_stdout=json.dumps(entries_2999),
+                pr_meta_stdout=json.dumps({"changed_files": 2999}),
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Low-risk diff", proc.stdout)
+
+    def test_pr_metadata_api_failure_or_invalid_changed_files_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, _ = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*"]}),
+                pr_config=None,
+                files_stdout=json.dumps([{"filename": "README.md"}]),
+                pr_meta_exit_code=1,
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("failed closed", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bin_dir, _ = self._setup_repo_and_mock_gh(
+                Path(tmp),
+                base_config=json.dumps({"high_risk_paths": [".github/workflows/*"]}),
+                pr_config=None,
+                files_stdout=json.dumps([{"filename": "README.md"}]),
+                pr_meta_stdout=json.dumps({"changed_files": True}),
+            )
+            proc = self._run_gate(work, bin_dir, {})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("changed_files", proc.stderr)
 
     def test_non_pr_event_skips_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:

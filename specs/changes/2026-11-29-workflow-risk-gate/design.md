@@ -2,7 +2,7 @@
 
 ## Threat Model & Security Invariants
 1. **Untrusted PR Head**: Anything inside the PR checkout (`.agent-ci.json`, renamed files, PR commits) is attacker/agent-controlled and MUST NOT influence policy rules.
-2. **Fail-Closed Policy Loading**: If base branch fetch fails, `BASE_REF` is missing on a PR event, `CONFIG_PATH` attempts path traversal, base config JSON is malformed, or the GitHub API fails to return PR files, the job MUST exit non-zero (`1`).
+2. **Fail-Closed Policy Loading**: If base branch fetch fails, `BASE_REF` is missing on a PR event, `CONFIG_PATH` attempts path traversal, base config JSON is malformed, the GitHub API fails to return PR metadata/files, or the PR file listing hits/exceeds GitHub's 3000-file `/pulls/{n}/files` truncation limit (or returns fewer entries than `changed_files`), the job MUST exit non-zero (`1`).
 3. **Zero Shell Injection**: All GitHub context values (`github.repository`, `github.event.pull_request.number`, `github.base_ref`, `inputs.config_path`) are passed via `env:` and consumed by Python with list-based `subprocess.run(..., shell=False)`.
 
 ## Workflow Execution Flow (`.github/workflows/reusable-risk-gate.yml`)
@@ -17,11 +17,12 @@
 5. Check `git cat-file -e refs/remotes/origin/<base_ref>:<config_path>`:
    - Absent on base branch: use secure defaults `[".github/workflows/*", ".agent-ci.json"]`.
    - Present on base branch: read via `git show refs/remotes/origin/<base_ref>:<config_path>`, parse JSON, validate top-level object and `high_risk_paths` list of non-empty strings (or fall back to defaults if `high_risk_paths` key is omitted).
-6. List all PR files via paginated REST API:
+6. Fetch PR metadata (`gh api repos/<repo>/pulls/<pr_number>`) to read `changed_files`, then list all PR files via paginated REST API:
    ```text
    gh api repos/<repo>/pulls/<pr_number>/files?per_page=100 --paginate
    ```
    Decode stdout with `json.JSONDecoder().raw_decode()` in a loop so multi-page concatenated JSON arrays (`[...][...]`) are parsed reliably across all `gh` CLI versions.
+   - **Fail-closed truncation guard**: Because GitHub's `/pulls/{n}/files` REST endpoint silently truncates at 3000 files even with `--paginate`, fail closed (label `needs-human`, remove `agent:auto-merge`, emit `::error::`, exit `1`) whenever `changed_files >= 3000` or `len(entries) >= 3000`. Also fail closed (exit `1`) if `len(entries) < changed_files` or PR metadata is missing/invalid.
 7. Extract normalized `filename` and `previous_filename` (when present) from every entry, deduplicating while preserving order.
 8. Match each path and its basename against normalized `high_risk_paths` patterns using `fnmatch.fnmatchcase`.
 9. On match (`len(hits) > 0`):

@@ -39,6 +39,11 @@ jobs:
           import urllib.parse
 
           DEFAULT_PATTERNS = [".github/workflows/*", ".agent-ci.json"]
+          MAX_PR_FILES_API_LIMIT = 3000
+
+
+          class TruncatedPRFilesError(RuntimeError):
+              """Raised when PR changed files hit GitHub's 3000-file REST API truncation limit."""
 
 
           def norm_path(path: str) -> str:
@@ -162,7 +167,42 @@ jobs:
               return [p.strip() for p in raw_patterns]
 
 
+          def get_pr_changed_files_count(repo: str, pr_number: str) -> int:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/pulls/{pr_number}",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(f"Failed to fetch PR metadata via gh api: {proc.stderr.strip()}")
+              data = json.loads(proc.stdout)
+              if not isinstance(data, dict):
+                  raise ValueError(f"Expected JSON object for PR metadata, got {type(data).__name__}")
+              changed_files = data.get("changed_files")
+              if (
+                  not isinstance(changed_files, int)
+                  or isinstance(changed_files, bool)
+                  or changed_files < 0
+              ):
+                  raise ValueError(
+                      f"Invalid or missing 'changed_files' in PR metadata: {changed_files!r}"
+                  )
+              return changed_files
+
+
           def list_pr_paths(repo: str, pr_number: str) -> list:
+              changed_files = get_pr_changed_files_count(repo, pr_number)
+              if changed_files >= MAX_PR_FILES_API_LIMIT:
+                  raise TruncatedPRFilesError(
+                      f"PR #{pr_number} reports {changed_files} changed file(s), reaching or "
+                      f"exceeding GitHub's {MAX_PR_FILES_API_LIMIT}-file /pulls/{{n}}/files API limit"
+                  )
+
               proc = subprocess.run(
                   [
                       "gh",
@@ -176,12 +216,28 @@ jobs:
               )
               if proc.returncode != 0:
                   raise RuntimeError(f"Failed to fetch PR files via gh api: {proc.stderr.strip()}")
+              if not proc.stdout.strip():
+                  raise ValueError("Empty response from GitHub PR files API")
               entries = parse_paginated_json_lists(proc.stdout)
+              if len(entries) >= MAX_PR_FILES_API_LIMIT:
+                  raise TruncatedPRFilesError(
+                      f"PR #{pr_number} returned {len(entries)} file entry/entries, reaching "
+                      f"GitHub's {MAX_PR_FILES_API_LIMIT}-file /pulls/{{n}}/files API truncation limit"
+                  )
+              if len(entries) < changed_files:
+                  raise RuntimeError(
+                      f"Incomplete PR file listing from GitHub API: received {len(entries)} of "
+                      f"{changed_files} changed file(s)"
+                  )
+
               seen = set()
               paths = []
               for entry in entries:
                   if not isinstance(entry, dict):
                       raise ValueError("Unexpected PR file entry from GitHub API")
+                  filename = entry.get("filename")
+                  if not isinstance(filename, str) or not norm_path(filename):
+                      raise ValueError("PR file entry missing valid 'filename'")
                   for key in ("filename", "previous_filename"):
                       val = entry.get(key)
                       if isinstance(val, str) and val.strip():
@@ -269,7 +325,15 @@ jobs:
 
               patterns = load_patterns_from_base(base_ref, config_path)
               norm_patterns = [norm_path(p) for p in patterns if norm_path(p)]
-              files = list_pr_paths(repo, pr_number)
+              try:
+                  files = list_pr_paths(repo, pr_number)
+              except TruncatedPRFilesError as exc:
+                  update_pr_labels_best_effort(repo, pr_number)
+                  print(
+                      f"::error::{exc}; refusing to pass potentially truncated file listing. "
+                      f"Labeled needs-human and blocked merge."
+                  )
+                  return 1
 
               hits = []
               for rel in files:
