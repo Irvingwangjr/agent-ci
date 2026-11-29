@@ -605,20 +605,37 @@ class Orchestrator:
             return events
 
         checks = summarize_status_rollup(pr)
-        pr_files = [f["path"] for f in (pr.get("files") or {}).get("nodes") or []]
-        high_risk_hits = match_high_risk_files(pr_files, cfg.high_risk_paths)
+        expected_files = pr.get("changedFiles")
+        risk_fetch_error: Optional[str] = None
+        try:
+            pr_files = self.gh.list_pr_files(
+                repo,
+                pr_num,
+                expected_count=expected_files if isinstance(expected_files, int) else None,
+            )
+            high_risk_hits = match_high_risk_files(pr_files, cfg.high_risk_paths)
+        except Exception as exc:
+            risk_fetch_error = str(exc)
+            high_risk_hits = []
 
-        # 1. Deterministic High-Risk Gate
+        is_high_risk = bool(high_risk_hits) or (risk_fetch_error is not None)
+
+        # 1. Deterministic High-Risk Gate (fail closed if complete file list cannot be fetched)
         risk_key = f"{repo}#PR{pr_num}"
         with self._state_lock:
             risk_state_map = state.setdefault("risk_checked_sha", {})
             risk_checked = risk_state_map.get(risk_key)
         if risk_checked != head_sha or checks.risk_state == "MISSING":
             if not self.dry_run:
-                if high_risk_hits:
+                if is_high_risk:
+                    risk_desc = (
+                        "Risk gate failed closed: could not fetch complete PR file list"
+                        if risk_fetch_error is not None
+                        else f"High-risk files touched ({len(high_risk_hits)}) — requires human approval"
+                    )
                     self.gh.set_commit_status(
                         repo, head_sha, STATUS_RISK_GATE, "failure",
-                        f"High-risk files touched ({len(high_risk_hits)}) — requires human approval",
+                        risk_desc,
                     )
                     checks.states[STATUS_RISK_GATE] = "FAILURE"
                     if STATUS_RISK_GATE in checks.pending:
@@ -637,26 +654,39 @@ class Orchestrator:
                         checks.failed.remove(STATUS_RISK_GATE)
                 with self._state_lock:
                     state.setdefault("risk_checked_sha", {})[risk_key] = head_sha
-            if high_risk_hits and LABEL_AUTO_MERGE in labels:
-                events.append({
+            if is_high_risk and LABEL_AUTO_MERGE in labels:
+                risk_event: Dict[str, Any] = {
                     "repo": repo,
                     "pr": pr_num,
                     "action": "risk_escalate",
                     "high_risk_files": high_risk_hits,
-                })
+                }
+                if risk_fetch_error is not None:
+                    risk_event["error"] = risk_fetch_error
+                events.append(risk_event)
                 if not self.dry_run:
                     self.gh.remove_pr_label(repo, pr_num, LABEL_AUTO_MERGE)
                     if LABEL_READY not in labels:
                         self.gh.add_pr_label(repo, pr_num, LABEL_READY)
-                    files_md = "\n".join(f"- `{p}`" for p in high_risk_hits)
-                    self.gh.comment_pr(
-                        repo,
-                        pr_num,
-                        f"🛡️ **High-Risk Gate Notice** (commit `{head_sha[:7]}`)\n\n"
-                        f"This PR modifies protected paths and will **NOT** auto-merge:\n{files_md}\n\n"
-                        f"Automated Review & Fix loops will still continue; switched `{LABEL_AUTO_MERGE}` → `{LABEL_READY}` for final manual merge.",
-                    )
+                    if risk_fetch_error is not None:
+                        self.gh.comment_pr(
+                            repo,
+                            pr_num,
+                            f"🛡️ **High-Risk Gate Notice** (commit `{head_sha[:7]}`)\n\n"
+                            f"Could not fetch the complete PR file list (`{risk_fetch_error}`). "
+                            f"Switched `{LABEL_AUTO_MERGE}` → `{LABEL_READY}` for manual merge.",
+                        )
+                    else:
+                        files_md = "\n".join(f"- `{p}`" for p in high_risk_hits)
+                        self.gh.comment_pr(
+                            repo,
+                            pr_num,
+                            f"🛡️ **High-Risk Gate Notice** (commit `{head_sha[:7]}`)\n\n"
+                            f"This PR modifies protected paths and will **NOT** auto-merge:\n{files_md}\n\n"
+                            f"Automated Review & Fix loops will still continue; switched `{LABEL_AUTO_MERGE}` → `{LABEL_READY}`.",
+                        )
                 labels.discard(LABEL_AUTO_MERGE)
+                labels.add(LABEL_READY)
                 labels.add(LABEL_READY)
 
         # Even if high-risk (needs-human), we STILL want to run read-only Auto Code Review once
@@ -714,7 +744,7 @@ class Orchestrator:
             return events
 
         # 3. Graded Auto-Merge (ONLY when agent:auto-merge is set and EVERY gate is green)
-        if LABEL_AUTO_MERGE in labels and not high_risk_hits:
+        if LABEL_AUTO_MERGE in labels and not is_high_risk:
             all_required_green = all(
                 checks.states.get(req) == "SUCCESS" for req in cfg.required_ci_checks
             )

@@ -33,7 +33,7 @@ query($owner: String!, $name: String!, $endCursor: String) {
         headRepository { nameWithOwner }
         author { login }
         labels(first: 20) { nodes { name } }
-        files(first: 100) { nodes { path } }
+        changedFiles
         closingIssuesReferences(first: 10) { nodes { number title } }
         comments(last: 50) {
           nodes {
@@ -242,6 +242,63 @@ class GitHubClient:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
         return all_prs
+
+    def list_pr_files(
+        self,
+        repo: str,
+        pr_number: int,
+        expected_count: Optional[int] = None,
+    ) -> List[str]:
+        """Fetch all changed file paths for a PR via REST pagination, including rename old paths.
+
+        Raises RuntimeError on any API error, malformed payload, or incomplete/truncated list.
+        """
+        paths: List[str] = []
+        seen_paths: Set[str] = set()
+        entry_count = 0
+        page = 1
+        per_page = 100
+        max_pages = 30  # GitHub REST /pulls/{n}/files caps at 3000 files
+
+        while True:
+            if page > max_pages:
+                raise RuntimeError(
+                    f"PR #{pr_number} file list exceeded REST pagination limit ({max_pages * per_page} files)"
+                )
+            out = self.run_gh(
+                ["api", f"repos/{repo}/pulls/{pr_number}/files?per_page={per_page}&page={page}"],
+                retry_transient=True,
+            )
+            try:
+                items = json.loads(out)
+            except Exception as exc:
+                raise RuntimeError(f"Failed to parse PR #{pr_number} files page {page}: {exc}") from exc
+
+            if not isinstance(items, list):
+                raise RuntimeError(f"Unexpected PR #{pr_number} files response type: {type(items).__name__}")
+
+            for item in items:
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"Unexpected PR #{pr_number} file entry: {type(item).__name__}")
+                entry_count += 1
+                filename = item.get("filename")
+                prev_filename = item.get("previous_filename")
+                if not isinstance(filename, str) or not filename.strip():
+                    raise RuntimeError(f"PR #{pr_number} file entry missing valid filename")
+                for candidate in (prev_filename, filename):
+                    if isinstance(candidate, str) and candidate.strip() and candidate not in seen_paths:
+                        seen_paths.add(candidate)
+                        paths.append(candidate)
+
+            if len(items) < per_page:
+                break
+            page += 1
+
+        if expected_count is not None and entry_count < expected_count:
+            raise RuntimeError(
+                f"PR #{pr_number} file list incomplete: fetched {entry_count}, expected {expected_count}"
+            )
+        return paths
 
     def get_pr_diff(self, repo: str, pr_number: int) -> str:
         return self.run_gh(["pr", "diff", str(pr_number), "--repo", repo], retry_transient=True)

@@ -3,6 +3,7 @@ import subprocess
 import unittest
 from unittest import mock
 
+from agent_ci.config import DEFAULT_HIGH_RISK_PATHS, match_high_risk_files
 from agent_ci.github import TRANSIENT_GH_ERROR_RE, GitHubClient
 
 
@@ -92,6 +93,63 @@ class TestGitHubClient(unittest.TestCase):
 
         self.assertEqual(mocked_run.call_count, 2)
         self.assertEqual([p["number"] for p in prs], [42])
+
+    def test_list_pr_files_paginates_beyond_100_files(self):
+        gh = GitHubClient()
+        page1 = [{"filename": f"src/file_{i}.py", "status": "modified"} for i in range(100)]
+        page2 = [
+            {"filename": "src/file_100.py", "status": "modified"},
+            {"filename": ".agent-ci.json", "status": "modified"},
+        ]
+        proc1 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page1), stderr="")
+        proc2 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page2), stderr="")
+
+        with mock.patch("subprocess.run", side_effect=[proc1, proc2]) as mocked_run:
+            files = gh.list_pr_files("Irvingwangjr/agent-ci", 5, expected_count=102)
+
+        self.assertEqual(mocked_run.call_count, 2)
+        self.assertIn("repos/Irvingwangjr/agent-ci/pulls/5/files?per_page=100&page=1", mocked_run.call_args_list[0].args[0])
+        self.assertIn("repos/Irvingwangjr/agent-ci/pulls/5/files?per_page=100&page=2", mocked_run.call_args_list[1].args[0])
+        self.assertEqual(len(files), 102)
+        self.assertIn(".agent-ci.json", files)
+        self.assertEqual(match_high_risk_files(files, [".agent-ci.json"]), [".agent-ci.json"])
+
+    def test_list_pr_files_includes_previous_filename_on_rename(self):
+        gh = GitHubClient()
+        page1 = [
+            {
+                "filename": "docs/ci.yml",
+                "previous_filename": ".github/workflows/ci.yml",
+                "status": "renamed",
+            }
+        ]
+        proc1 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page1), stderr="")
+
+        with mock.patch("subprocess.run", return_value=proc1):
+            files = gh.list_pr_files("Irvingwangjr/agent-ci", 5, expected_count=1)
+
+        self.assertEqual(files, [".github/workflows/ci.yml", "docs/ci.yml"])
+        self.assertEqual(
+            match_high_risk_files(files, [".github/workflows/*"]),
+            [".github/workflows/ci.yml"],
+        )
+
+    def test_list_pr_files_raises_on_incomplete_count(self):
+        gh = GitHubClient()
+        page1 = [{"filename": "src/a.py", "status": "modified"}]
+        proc1 = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=json.dumps(page1), stderr="")
+
+        with mock.patch("subprocess.run", return_value=proc1):
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                gh.list_pr_files("Irvingwangjr/agent-ci", 5, expected_count=105)
+
+    def test_list_pr_files_raises_on_gh_error(self):
+        gh = GitHubClient()
+        fail_proc = subprocess.CompletedProcess(args=["gh"], returncode=1, stdout="", stderr="HTTP 500 Internal Server Error")
+
+        with mock.patch("subprocess.run", return_value=fail_proc):
+            with self.assertRaises(RuntimeError):
+                gh.list_pr_files("Irvingwangjr/agent-ci", 5)
 
 
 if __name__ == "__main__":

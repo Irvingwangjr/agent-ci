@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 
 from agent_ci.config import (
+    DEFAULT_HIGH_RISK_PATHS,
     RepoConfig,
+    load_json,
     load_watched_repos,
     match_high_risk_files,
     register_watched_repo,
@@ -65,6 +67,14 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].repo, "Irvingwangjr/demo")
             self.assertEqual(loaded[0].local_path, repo_dir.resolve())
+
+    def test_default_high_risk_paths_is_empty_for_full_autonomy(self):
+        self.assertEqual(DEFAULT_HIGH_RISK_PATHS, [])
+
+    def test_repo_agent_ci_json_allows_full_autonomy(self):
+        repo_cfg_path = Path(__file__).resolve().parent.parent / ".agent-ci.json"
+        cfg = RepoConfig.from_dict(load_json(repo_cfg_path, {}))
+        self.assertEqual(cfg.high_risk_paths, [])
 
 
 if __name__ == "__main__":
