@@ -369,14 +369,27 @@ class Orchestrator:
     ) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         repo = entry.repo
+
+        cd_event = self.sync_local_main(entry, cfg)
+        if cd_event:
+            events.append(cd_event)
+
         prs = self.gh.list_open_prs(repo)
 
         linked_issues = set()
+        merged_any = False
         for pr in prs:
             for ref in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
                 linked_issues.add(ref["number"])
             pr_events = self._process_pr(entry, cfg, pr, state)
+            if any(ev.get("action") == "auto_merge" for ev in pr_events):
+                merged_any = True
             events.extend(pr_events)
+
+        if merged_any:
+            post_merge_cd = self.sync_local_main(entry, cfg)
+            if post_merge_cd:
+                events.append(post_merge_cd)
 
         issues = self.gh.list_open_issues(repo)
         for issue in issues:
@@ -387,6 +400,86 @@ class Orchestrator:
                 break
 
         return events
+
+    def sync_local_main(
+        self,
+        entry: WatchedRepo,
+        cfg: RepoConfig,
+    ) -> Optional[Dict[str, Any]]:
+        """Safely fast-forward local default branch with verification & automatic rollback."""
+        if not cfg.cd_auto_pull_main:
+            return None
+
+        repo_path = entry.local_path
+        branch = cfg.default_branch
+        current_branch = self.worktrees.get_current_branch(repo_path)
+        if current_branch != branch:
+            return None
+
+        if self.worktrees.has_uncommitted_changes(repo_path):
+            return None
+
+        try:
+            self.worktrees.fetch_branch(repo_path, branch)
+            old_sha = self.worktrees.get_ref_sha(repo_path, "HEAD")
+            remote_sha = self.worktrees.get_ref_sha(repo_path, f"origin/{branch}")
+        except Exception as exc:
+            return {"repo": entry.repo, "action": "cd_fetch_error", "error": str(exc)}
+
+        if old_sha == remote_sha:
+            return None
+
+        if self.dry_run:
+            return {
+                "repo": entry.repo,
+                "action": "would_cd_pull",
+                "old_sha": old_sha,
+                "new_sha": remote_sha,
+            }
+
+        if not self.worktrees.fast_forward_pull(repo_path, branch):
+            return {
+                "repo": entry.repo,
+                "action": "cd_skipped_diverged",
+                "old_sha": old_sha,
+                "remote_sha": remote_sha,
+            }
+
+        new_sha = self.worktrees.get_ref_sha(repo_path, "HEAD")
+
+        if cfg.cd_post_pull_verify:
+            ok, verify_log = run_local_checks(
+                cfg.cd_post_pull_verify,
+                repo_path,
+                timeout_seconds=cfg.local_check_timeout_seconds,
+            )
+            if not ok:
+                self.worktrees.hard_reset(repo_path, old_sha)
+                return {
+                    "repo": entry.repo,
+                    "action": "cd_rolled_back",
+                    "old_sha": old_sha,
+                    "failed_sha": new_sha,
+                    "error": verify_log[-1000:],
+                }
+
+        post_ok = True
+        post_log = ""
+        if cfg.cd_post_pull_commands:
+            post_ok, post_log = run_local_checks(
+                cfg.cd_post_pull_commands,
+                repo_path,
+                timeout_seconds=cfg.local_check_timeout_seconds,
+            )
+
+        return {
+            "repo": entry.repo,
+            "action": "cd_updated",
+            "old_sha": old_sha,
+            "new_sha": new_sha,
+            "post_commands_ok": post_ok,
+            "post_log": "" if post_ok else post_log[-1000:],
+        }
 
     def _process_pr(
         self,

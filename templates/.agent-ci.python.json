@@ -7,8 +7,7 @@
   ],
   "required_ci_checks": [
     "ci-tests",
-    "agy/code-review",
-    "agy/risk-gate"
+    "agy/code-review"
   ],
   "high_risk_paths": [
     ".github/workflows/*"

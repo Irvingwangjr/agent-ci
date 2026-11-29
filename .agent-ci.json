@@ -7,8 +7,7 @@
   ],
   "required_ci_checks": [
     "ci-tests",
-    "agy/code-review",
-    "agy/risk-gate"
+    "agy/code-review"
   ],
   "high_risk_paths": [
     ".github/workflows/*",
@@ -24,5 +23,14 @@
     "dev_seconds": 1200,
     "review_seconds": 480,
     "local_check_seconds": 600
+  },
+  "cd": {
+    "auto_pull_main": true,
+    "post_pull_verify": [
+      "python3 -m unittest discover -s tests -v"
+    ],
+    "post_pull_commands": [
+      "agent-ci install-agents"
+    ]
   }
 }

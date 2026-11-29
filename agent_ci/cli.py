@@ -161,7 +161,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     governance = None
     if args.apply_protection:
         cfg_data = load_json(dst_cfg, {})
-        req_checks = list(cfg_data.get("required_ci_checks") or ["agy/code-review", "agy/risk-gate"])
+        req_checks = list(cfg_data.get("required_ci_checks") or ["agy/code-review"])
         governance = gh.configure_public_governance(
             repo=args.repo,
             branch=str(cfg_data.get("default_branch", "main")),

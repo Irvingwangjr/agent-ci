@@ -133,3 +133,28 @@ class WorktreeManager:
     def get_changed_files(wt_path: Path, base_ref: str) -> list[str]:
         proc = run_git(["diff", "--name-only", f"{base_ref}...HEAD"], cwd=wt_path)
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    @staticmethod
+    def get_current_branch(repo_path: Path) -> str:
+        return run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_path).stdout.strip()
+
+    @staticmethod
+    def fetch_branch(repo_path: Path, branch: str) -> None:
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", branch], cwd=repo_path)
+
+    @staticmethod
+    def get_ref_sha(repo_path: Path, ref: str) -> str:
+        return run_git(["rev-parse", ref], cwd=repo_path).stdout.strip()
+
+    @staticmethod
+    def fast_forward_pull(repo_path: Path, branch: str) -> bool:
+        proc = run_git(
+            ["-c", "http.version=HTTP/1.1", "pull", "--ff-only", "origin", branch],
+            cwd=repo_path,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    @staticmethod
+    def hard_reset(repo_path: Path, commit_sha: str) -> None:
+        run_git(["reset", "--hard", commit_sha], cwd=repo_path)

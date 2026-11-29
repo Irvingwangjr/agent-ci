@@ -72,6 +72,20 @@ Any Public or Private repository can call:
 - `Irvingwangjr/agent-ci/.github/workflows/reusable-node-xhs.yml@main`
 - `Irvingwangjr/agent-ci/.github/workflows/reusable-go.yml@main`
 
+## Safe Self-Update CD (Opt-In)
+
+Repositories (including `agent-ci` itself) can opt into safe local fast-forward deployment in `.agent-ci.json`:
+
+```json
+"cd": {
+  "auto_pull_main": true,
+  "post_pull_verify": ["python3 -m unittest discover -s tests -v"],
+  "post_pull_commands": ["agent-ci install-agents"]
+}
+```
+
+Guardrails: only pulls when the local repo is cleanly on `default_branch` (`git status --porcelain` empty), uses `--ff-only`, and **automatically rolls back (`git reset --hard <old_sha>`)** if any `post_pull_verify` command fails.
+
 ## Security Guardrails
 - **Allowlist-only execution**: Issues and comments from accounts outside `allowed_actors` are strictly ignored.
 - **No fork PR execution**: Fork PRs are never checked out or executed on the worker host.
