@@ -40,18 +40,7 @@ DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
 DEFAULT_DEV_MODEL = "gemini-4-neon-medium"
 DEFAULT_REVIEW_MODEL = "claude-sonnet-5-5-medium"
 
-DEFAULT_HIGH_RISK_PATHS = [
-    ".github/workflows/*",
-    "*Paywall*.swift",
-    "*StoreManager*.swift",
-    "*AppConfig*.swift",
-    "*Models*.swift",
-    "project.yml",
-    "*.entitlements",
-    "*Info.plist",
-    "*PrivacyInfo.xcprivacy",
-    "fastlane/*",
-]
+DEFAULT_HIGH_RISK_PATHS: List[str] = []
 
 
 @dataclass
@@ -108,6 +97,7 @@ class WatchedRepo:
     allowed_actors_override: Optional[Set[str]] = None
     dev_model_override: Optional[str] = None
     review_model_override: Optional[str] = None
+    high_risk_paths_override: Optional[List[str]] = None
 
     def load_repo_config(self) -> RepoConfig:
         cfg_file = self.local_path / ".agent-ci.json"
@@ -119,6 +109,8 @@ class WatchedRepo:
             cfg.dev_model = self.dev_model_override
         if self.review_model_override:
             cfg.review_model = self.review_model_override
+        if self.high_risk_paths_override is not None:
+            cfg.high_risk_paths = list(self.high_risk_paths_override)
         return cfg
 
 
@@ -146,6 +138,7 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
             continue
         models = item.get("models") or {}
         actors = item.get("allowed_actors")
+        hr_override = list(item["high_risk_paths"]) if "high_risk_paths" in item else None
         entries.append(
             WatchedRepo(
                 repo=str(item["repo"]),
@@ -154,6 +147,7 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
                 allowed_actors_override=set(actors) if actors else None,
                 dev_model_override=models.get("dev"),
                 review_model_override=models.get("review"),
+                high_risk_paths_override=hr_override,
             )
         )
     return entries

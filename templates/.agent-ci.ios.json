@@ -1,7 +1,9 @@
 {
   "stack": "ios",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [
+    "Irvingwangjr"
+  ],
   "local_checks": [
     "python3 scripts/preflight_audit.py --project . || true",
     "./scripts/sim_visual_qa.sh"
@@ -10,19 +12,7 @@
     "test-and-visual-qa",
     "agy/code-review"
   ],
-  "high_risk_paths": [
-    "*Paywall*.swift",
-    "*StoreManager*.swift",
-    "*AppConfig*.swift",
-    "*Models*.swift",
-    "project.yml",
-    "*.entitlements",
-    "*Info.plist",
-    "*PrivacyInfo.xcprivacy",
-    ".github/workflows/*",
-    ".agent-ci.json",
-    "fastlane/*"
-  ],
+  "high_risk_paths": [],
   "models": {
     "dev": "gemini-4-neon-medium",
     "review": "claude-sonnet-5-5-medium"

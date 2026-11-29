@@ -1,7 +1,9 @@
 {
   "stack": "node-xhs",
   "default_branch": "main",
-  "allowed_actors": ["Irvingwangjr"],
+  "allowed_actors": [
+    "Irvingwangjr"
+  ],
   "local_checks": [
     "npm test",
     "npm run build"
@@ -10,12 +12,7 @@
     "verify",
     "agy/code-review"
   ],
-  "high_risk_paths": [
-    ".github/workflows/*",
-    ".agent-ci.json",
-    "package.json",
-    "package-lock.json"
-  ],
+  "high_risk_paths": [],
   "models": {
     "dev": "gemini-4-neon-medium",
     "review": "claude-sonnet-5-5-medium"

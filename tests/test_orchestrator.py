@@ -105,6 +105,10 @@ class FakeWorktreeManager:
         self.reset_to.append(commit_sha)
         self.head_sha = commit_sha
 
+    def start_merge_origin_branch(self, wt_path: Path, base_branch: str):
+        self.head_sha = "merged999"
+        return True, []
+
 
 class FakeGitHub:
     def __init__(self, issues=None, prs=None, diff_text=SAMPLE_DIFF):
@@ -197,6 +201,10 @@ class FakeGitHub:
 
     def reply_and_resolve_thread(self, thread_id: str, reply_body: str):
         self.resolved_threads.append(thread_id)
+
+    def update_pr_branch(self, repo: str, pr_number: int) -> bool:
+        self.comments.append(("update_branch", pr_number, repo))
+        return True
 
     def merge_pr_squash(self, repo: str, pr_number: int, head_sha: str):
         self.merged_prs.append((pr_number, head_sha))
@@ -1216,6 +1224,43 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(gh.pr_labels_added, [])
             saved = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(saved["pr_fix_rounds"]["Irvingwangjr/demo#PR33"]["rounds"], 0)
+
+    def test_conflicting_pr_auto_resolves_and_pushes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[],"high_risk_paths":[]}')
+            pr = {
+                "number": 44,
+                "title": "Conflicting PR",
+                "body": "Closes #44",
+                "url": "https://github.com/Irvingwangjr/demo/pull/44",
+                "headRefName": "agent/issue-44",
+                "headRefOid": "sha44",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": [{"number": 44, "title": "Fix"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": "sha44", "statusCheckRollup": {"contexts": {"nodes": [
+                    {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                ]}}}}]},
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            wt = FakeWorktreeManager(repo_dir, head_sha="sha44", remote_sha="main888")
+            orch = Orchestrator(gh=gh, agy=FakeAgy(), worktrees=wt, state_file=repo_dir / "state.json", max_workers=1)
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            actions = [e["action"] for e in res["events"]]
+            self.assertIn("resolved_conflicts", actions)
+            self.assertEqual(wt.pushed, ["agent/issue-44"])
+            self.assertEqual(gh.merged_prs, [])
 
 
 if __name__ == "__main__":

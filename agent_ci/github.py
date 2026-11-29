@@ -29,6 +29,7 @@ query($owner: String!, $name: String!, $endCursor: String) {
         baseRefName
         isDraft
         mergeable
+        mergeStateStatus
         headRepository { nameWithOwner }
         author { login }
         labels(first: 20) { nodes { name } }
@@ -409,6 +410,14 @@ class GitHubClient:
             "-f", "query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
             "-f", f"id={thread_id}",
         ], check=False)
+
+    def update_pr_branch(self, repo: str, pr_number: int) -> bool:
+        proc = subprocess.run(
+            ["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{pr_number}/update-branch"],
+            text=True,
+            capture_output=True,
+        )
+        return proc.returncode == 0
 
     def merge_pr_squash(self, repo: str, pr_number: int, head_sha: str) -> None:
         self.run_gh([

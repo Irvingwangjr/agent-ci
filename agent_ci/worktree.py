@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Optional, Tuple
 
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agent-ci-worktrees"
 
@@ -207,3 +207,14 @@ class WorktreeManager:
     @staticmethod
     def hard_reset(repo_path: Path, commit_sha: str) -> None:
         run_git(["reset", "--hard", commit_sha], cwd=repo_path)
+
+    @staticmethod
+    def start_merge_origin_branch(wt_path: Path, base_branch: str) -> Tuple[bool, list[str]]:
+        """Fetch origin/<base_branch> and attempt merge; return (clean_merged, conflicted_files)."""
+        run_git(["-c", "http.version=HTTP/1.1", "fetch", "origin", base_branch], cwd=wt_path, retry_network=True)
+        proc = run_git(["merge", f"origin/{base_branch}", "--no-edit"], cwd=wt_path, check=False)
+        if proc.returncode == 0:
+            return True, []
+        u = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt_path, check=False)
+        conflicted = [line.strip() for line in u.stdout.splitlines() if line.strip()]
+        return False, conflicted

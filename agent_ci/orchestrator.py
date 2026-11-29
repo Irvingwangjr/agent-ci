@@ -704,6 +704,15 @@ class Orchestrator:
                 events.append(fix_event)
             return events
 
+        # 2.5 Auto-resolve merge conflicts (DIRTY / CONFLICTING) before attempting merge
+        mergeable = (pr.get("mergeable") or "").upper()
+        merge_state = (pr.get("mergeStateStatus") or "").upper()
+        if (mergeable == "CONFLICTING" or merge_state == "DIRTY") and not pending_non_review:
+            conflict_ev = self._maybe_resolve_conflicts(entry, cfg, pr, state)
+            if conflict_ev:
+                events.append(conflict_ev)
+            return events
+
         # 3. Graded Auto-Merge (ONLY when agent:auto-merge is set and EVERY gate is green)
         if LABEL_AUTO_MERGE in labels and not high_risk_hits:
             all_required_green = all(
@@ -716,6 +725,16 @@ class Orchestrator:
                 and not checks.pending
                 and not unresolved
             ):
+                if merge_state == "BEHIND":
+                    events.append({
+                        "repo": repo,
+                        "pr": pr_num,
+                        "action": "update_branch",
+                        "head_sha": head_sha,
+                    })
+                    if not self.dry_run:
+                        self.gh.update_pr_branch(repo, pr_num)
+                    return events
                 events.append({
                     "repo": repo,
                     "pr": pr_num,
@@ -728,6 +747,104 @@ class Orchestrator:
                         self.gh.remove_issue_label(repo, ref["number"], LABEL_IN_PROGRESS)
 
         return events
+
+    def _maybe_resolve_conflicts(
+        self,
+        entry: WatchedRepo,
+        cfg: RepoConfig,
+        pr: Dict[str, Any],
+        state: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Automatically merge default_branch into a conflicting PR branch using ci-dev if needed."""
+        repo = entry.repo
+        pr_num = pr["number"]
+        head_sha = pr["headRefOid"]
+        head_branch = pr["headRefName"]
+        base_branch = pr.get("baseRefName") or cfg.default_branch
+        pr_key = f"{repo}#PR{pr_num}"
+
+        try:
+            self.worktrees.fetch_branch(entry.local_path, base_branch)
+            base_sha = self.worktrees.get_ref_sha(entry.local_path, f"origin/{base_branch}")
+        except TransientGitNetworkError as exc:
+            return {"repo": repo, "pr": pr_num, "action": "conflict_transient_network_retry", "error": str(exc)}
+        except Exception as exc:
+            return {"repo": repo, "pr": pr_num, "action": "conflict_fetch_error", "error": str(exc)}
+
+        sig = f"{head_sha[:10]}:{base_sha[:10]}"
+        with self._state_lock:
+            prev_sig = (state.get("conflict_attempted_sig") or {}).get(pr_key)
+        if prev_sig == sig:
+            return None
+
+        if self.dry_run:
+            return {"repo": repo, "pr": pr_num, "action": "would_resolve_conflicts", "sig": sig}
+
+        with self._state_lock:
+            state.setdefault("conflict_attempted_sig", {})[pr_key] = sig
+            save_json(self.state_file, state)
+
+        try:
+            with self.worktrees.checkout_existing_branch(entry.local_path, repo, head_branch) as wt:
+                before_sha = self.worktrees.get_head_sha(wt)
+                clean, conflicted = self.worktrees.start_merge_origin_branch(wt, base_branch)
+                if not clean:
+                    checks_md = "\n".join(f"- `{c}`" for c in cfg.local_checks) or "- (none configured)"
+                    files_md = "\n".join(f"- `{f}`" for f in conflicted) or "- (check `git status`)"
+                    prompt = (
+                        f"Resolve git merge conflicts while merging `origin/{base_branch}` into PR #{pr_num} "
+                        f"(`{head_branch}`) in `{repo}`.\n\n"
+                        f"## Conflicted Files\n{files_md}\n\n"
+                        f"## Required Local Checks\n{checks_md}\n\n"
+                        f"## Instructions\n"
+                        f"1. Carefully resolve ALL conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) preserving BOTH `origin/{base_branch}` and this PR's intended changes.\n"
+                        f"2. Run the required local checks above and ensure every test passes.\n"
+                        f"3. Complete the merge commit (`git add -A && git commit --no-edit`). Do NOT push.\n"
+                        f"4. Return raw JSON matching the dev schema (`ready`, `pr_title`, `pr_body`, `summary`)."
+                    )
+                    res = self.agy.run_dev(
+                        prompt=prompt,
+                        cwd=wt,
+                        model=cfg.dev_model,
+                        timeout_seconds=cfg.dev_timeout_seconds,
+                    )
+                    if not res.ok or not res.structured_output.get("ready"):
+                        return {
+                            "repo": repo,
+                            "pr": pr_num,
+                            "action": "conflict_resolve_failed",
+                            "error": res.error or res.structured_output.get("needs_human_reason") or "not ready",
+                        }
+
+                checks_ok, checks_log = self._run_stack_checks(cfg, wt)
+                if not checks_ok:
+                    return {
+                        "repo": repo,
+                        "pr": pr_num,
+                        "action": "conflict_local_checks_failed",
+                        "error": checks_log[-1000:],
+                    }
+
+                after_sha = self.worktrees.get_head_sha(wt)
+                if after_sha == before_sha:
+                    return {"repo": repo, "pr": pr_num, "action": "conflict_no_commit"}
+
+                self.worktrees.push_branch(wt, head_branch)
+        except TransientGitNetworkError as exc:
+            with self._state_lock:
+                (state.get("conflict_attempted_sig") or {}).pop(pr_key, None)
+                save_json(self.state_file, state)
+            return {"repo": repo, "pr": pr_num, "action": "conflict_transient_network_retry", "error": str(exc)}
+
+        self.gh.set_commit_status(
+            repo, after_sha, STATUS_LOCAL_QA, "success",
+            f"Merged origin/{base_branch} and passed local checks",
+        )
+        self.gh.comment_pr(
+            repo, pr_num,
+            f"🔀 **Auto-Resolved Merge Conflicts** with `{base_branch}` (`{base_sha[:7]}`) → pushed `{after_sha[:7]}`.",
+        )
+        return {"repo": repo, "pr": pr_num, "action": "resolved_conflicts", "new_sha": after_sha}
 
     def _extract_unresolved_threads(
         self,
