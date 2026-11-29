@@ -1,8 +1,20 @@
 name: Agent CI · Risk Gate
 
+# Security recommendation:
+# Pin {{CONTROL_REF}} to an immutable release tag (e.g. v0.1.0) or a full 40-char
+# commit SHA rather than a mutable branch such as `main`.
+#
+# Branch Protection setup:
+# Add the resulting Check Run `risk-gate / risk-gate` as a required status check on
+# your default branch so PRs touching protected paths cannot merge automatically.
+# Note: `risk-gate / risk-gate` is the GitHub Actions check name (distinct from the
+# local worker's `agy/risk-gate` commit status). Because high-risk PRs intentionally
+# fail this check, allow human override via repository ruleset bypass or
+# `enforce_admins: false` when merging reviewed high-risk PRs.
+
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, edited, labeled]
 
 permissions:
   contents: read
@@ -10,4 +22,4 @@ permissions:
 
 jobs:
   risk-gate:
-    uses: {{CONTROL_REPO}}/.github/workflows/reusable-risk-gate.yml@main
+    uses: {{CONTROL_REPO}}/.github/workflows/reusable-risk-gate.yml@{{CONTROL_REF}}

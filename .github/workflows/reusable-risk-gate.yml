@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       config_path:
-        description: "Path to .agent-ci.json in caller repo"
+        description: "Path to .agent-ci.json in caller repo (read strictly from base branch)"
         required: false
         type: string
         default: ".agent-ci.json"
@@ -20,57 +20,350 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Evaluate high-risk file patterns
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
           CONFIG_PATH: ${{ inputs.config_path }}
         run: |
           python3 - <<'PY'
-          import fnmatch, json, os, subprocess, sys
-          from pathlib import Path
+          import fnmatch
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
 
-          pr_number = os.environ.get("PR_NUMBER", "").strip()
-          if not pr_number:
-              print("Not a pull_request event; skipping risk gate.")
-              sys.exit(0)
+          DEFAULT_PATTERNS = [".github/workflows/*", ".agent-ci.json"]
+          MAX_PR_FILES_API_LIMIT = 3000
 
-          cfg_file = Path(os.environ.get("CONFIG_PATH", ".agent-ci.json"))
-          patterns = [".github/workflows/*"]
-          if cfg_file.exists():
-              cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-              if "high_risk_paths" in cfg:
-                  patterns = list(cfg["high_risk_paths"])
 
-          out = subprocess.check_output(
-              ["gh", "pr", "view", pr_number, "--json", "files,labels"],
-              text=True,
-          )
-          data = json.loads(out)
-          def norm_path(p):
-              p = p.strip()
+          class TruncatedPRFilesError(RuntimeError):
+              """Raised when PR changed files hit GitHub's 3000-file REST API truncation limit."""
+
+
+          def norm_path(path: str) -> str:
+              p = path.strip().replace("\\", "/")
               while p.startswith("./"):
                   p = p[2:]
               return p.lstrip("/")
 
-          files = [norm_path(f["path"]) for f in data.get("files") or []]
-          labels = {l["name"] for l in data.get("labels") or []}
 
-          hits = []
-          for rel in files:
-              base = os.path.basename(rel)
-              if any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(base, p) for p in patterns):
-                  hits.append(rel)
+          def normalize_config_path(raw: str) -> str:
+              p = norm_path(raw)
+              parts = [seg for seg in p.split("/") if seg]
+              if (
+                  not p
+                  or not parts
+                  or any(seg in (".", "..") for seg in parts)
+                  or ":" in p
+                  or "\n" in p
+                  or "\r" in p
+                  or "\x00" in p
+              ):
+                  raise ValueError(f"Invalid config_path: {raw!r}")
+              return "/".join(parts)
 
-          if hits:
-              print("High-risk files matched:", hits)
+
+          def validate_base_ref(raw: str) -> str:
+              ref = raw.strip()
+              if not ref or any(ch in ref for ch in ("\n", "\r", "\x00", " ")):
+                  raise ValueError(f"Invalid or missing BASE_REF: {raw!r}")
+              chk = subprocess.run(
+                  ["git", "check-ref-format", "--branch", ref],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if chk.returncode != 0:
+                  raise ValueError(f"Invalid BASE_REF format: {raw!r}")
+              return ref
+
+
+          def parse_paginated_json_lists(raw: str) -> list:
+              decoder = json.JSONDecoder()
+              items = []
+              idx = 0
+              length = len(raw)
+              while idx < length:
+                  while idx < length and raw[idx].isspace():
+                      idx += 1
+                  if idx >= length:
+                      break
+                  obj, end = decoder.raw_decode(raw, idx)
+                  if not isinstance(obj, list):
+                      raise ValueError(f"Expected JSON array page, got {type(obj).__name__}")
+                  items.extend(obj)
+                  idx = end
+              return items
+
+
+          def load_patterns_from_base(base_ref: str, config_path: str) -> list:
+              refspec = f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"
+              fetch_proc = subprocess.run(
+                  ["git", "fetch", "--no-tags", "--depth=1", "origin", "--", refspec],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if fetch_proc.returncode != 0:
+                  raise RuntimeError(
+                      f"Failed to fetch base branch '{base_ref}' from origin: {fetch_proc.stderr.strip()}"
+                  )
+
+              remote_ref = f"refs/remotes/origin/{base_ref}"
+              verify_proc = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"{remote_ref}^{{commit}}"],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if verify_proc.returncode != 0:
+                  raise RuntimeError(
+                      f"Base branch ref '{remote_ref}' did not resolve to a commit: {verify_proc.stderr.strip()}"
+                  )
+
+              blob_spec = f"{remote_ref}:{config_path}"
+              exists_proc = subprocess.run(
+                  ["git", "cat-file", "-e", blob_spec],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if exists_proc.returncode != 0:
+                  print(
+                      f"Config '{config_path}' not found on origin/{base_ref}; "
+                      f"using default high-risk patterns: {DEFAULT_PATTERNS}"
+                  )
+                  return list(DEFAULT_PATTERNS)
+
+              show_proc = subprocess.run(
+                  ["git", "show", blob_spec],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if show_proc.returncode != 0:
+                  raise RuntimeError(
+                      f"Failed to read '{config_path}' from origin/{base_ref}: {show_proc.stderr.strip()}"
+                  )
+
+              cfg = json.loads(show_proc.stdout)
+              if not isinstance(cfg, dict):
+                  raise ValueError(f"Base config '{config_path}' must be a JSON object")
+              if "high_risk_paths" not in cfg:
+                  return list(DEFAULT_PATTERNS)
+              raw_patterns = cfg["high_risk_paths"]
+              if not isinstance(raw_patterns, list) or not all(
+                  isinstance(p, str) and p.strip() for p in raw_patterns
+              ):
+                  raise ValueError(
+                      f"'high_risk_paths' in origin/{base_ref}:{config_path} must be a list of non-empty strings"
+                  )
+              return [p.strip() for p in raw_patterns]
+
+
+          def get_pr_changed_files_count(repo: str, pr_number: str) -> int:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/pulls/{pr_number}",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(f"Failed to fetch PR metadata via gh api: {proc.stderr.strip()}")
+              data = json.loads(proc.stdout)
+              if not isinstance(data, dict):
+                  raise ValueError(f"Expected JSON object for PR metadata, got {type(data).__name__}")
+              changed_files = data.get("changed_files")
+              if (
+                  not isinstance(changed_files, int)
+                  or isinstance(changed_files, bool)
+                  or changed_files < 0
+              ):
+                  raise ValueError(
+                      f"Invalid or missing 'changed_files' in PR metadata: {changed_files!r}"
+                  )
+              return changed_files
+
+
+          def list_pr_paths(repo: str, pr_number: str) -> list:
+              changed_files = get_pr_changed_files_count(repo, pr_number)
+              if changed_files >= MAX_PR_FILES_API_LIMIT:
+                  raise TruncatedPRFilesError(
+                      f"PR #{pr_number} reports {changed_files} changed file(s), reaching or "
+                      f"exceeding GitHub's {MAX_PR_FILES_API_LIMIT}-file /pulls/{{n}}/files API limit"
+                  )
+
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/pulls/{pr_number}/files?per_page=100",
+                      "--paginate",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(f"Failed to fetch PR files via gh api: {proc.stderr.strip()}")
+              if not proc.stdout.strip():
+                  raise ValueError("Empty response from GitHub PR files API")
+              entries = parse_paginated_json_lists(proc.stdout)
+              if len(entries) >= MAX_PR_FILES_API_LIMIT:
+                  raise TruncatedPRFilesError(
+                      f"PR #{pr_number} returned {len(entries)} file entry/entries, reaching "
+                      f"GitHub's {MAX_PR_FILES_API_LIMIT}-file /pulls/{{n}}/files API truncation limit"
+                  )
+              if len(entries) < changed_files:
+                  raise RuntimeError(
+                      f"Incomplete PR file listing from GitHub API: received {len(entries)} of "
+                      f"{changed_files} changed file(s)"
+                  )
+
+              seen = set()
+              paths = []
+              for entry in entries:
+                  if not isinstance(entry, dict):
+                      raise ValueError("Unexpected PR file entry from GitHub API")
+                  filename = entry.get("filename")
+                  if not isinstance(filename, str) or not norm_path(filename):
+                      raise ValueError("PR file entry missing valid 'filename'")
+                  for key in ("filename", "previous_filename"):
+                      val = entry.get(key)
+                      if isinstance(val, str) and val.strip():
+                          np = norm_path(val)
+                          if np and np not in seen:
+                              seen.add(np)
+                              paths.append(np)
+              return paths
+
+
+          def update_pr_labels_best_effort(repo: str, pr_number: str) -> None:
+              labels = set()
+              lbl_proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/issues/{pr_number}/labels?per_page=100",
+                      "--paginate",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if lbl_proc.returncode == 0:
+                  try:
+                      for item in parse_paginated_json_lists(lbl_proc.stdout):
+                          if isinstance(item, dict) and isinstance(item.get("name"), str):
+                              labels.add(item["name"])
+                  except Exception as exc:
+                      print(f"::warning::Failed to parse existing PR labels: {exc}")
+              else:
+                  print(f"::warning::Failed to fetch existing PR labels: {lbl_proc.stderr.strip()}")
+
               if "needs-human" not in labels:
-                  subprocess.run(["gh", "pr", "edit", pr_number, "--add-label", "needs-human"], check=False)
+                  add_proc = subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          "-X",
+                          "POST",
+                          f"repos/{repo}/issues/{pr_number}/labels",
+                          "--input",
+                          "-",
+                      ],
+                      input=json.dumps({"labels": ["needs-human"]}),
+                      text=True,
+                      capture_output=True,
+                      check=False,
+                  )
+                  if add_proc.returncode != 0:
+                      print(f"::warning::Failed to add needs-human label: {add_proc.stderr.strip()}")
+
               if "agent:auto-merge" in labels:
-                  subprocess.run(["gh", "pr", "edit", pr_number, "--remove-label", "agent:auto-merge"], check=False)
-              print("::warning::PR touches high-risk paths; labeled needs-human and blocked auto-merge.")
-          else:
-              print("Low-risk diff: 0 protected paths touched.")
+                  encoded = urllib.parse.quote("agent:auto-merge", safe="")
+                  rm_proc = subprocess.run(
+                      [
+                          "gh",
+                          "api",
+                          "-X",
+                          "DELETE",
+                          f"repos/{repo}/issues/{pr_number}/labels/{encoded}",
+                      ],
+                      text=True,
+                      capture_output=True,
+                      check=False,
+                  )
+                  if rm_proc.returncode != 0:
+                      print(f"::warning::Failed to remove agent:auto-merge label: {rm_proc.stderr.strip()}")
+
+
+          def main() -> int:
+              pr_number = os.environ.get("PR_NUMBER", "").strip()
+              if not pr_number:
+                  print("Not a pull_request event; skipping risk gate.")
+                  return 0
+              if not pr_number.isdigit():
+                  raise ValueError(f"Invalid PR_NUMBER: {pr_number!r}")
+
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              if not repo or "/" not in repo or any(ch.isspace() for ch in repo):
+                  raise ValueError(f"Invalid or missing GITHUB_REPOSITORY: {repo!r}")
+
+              base_ref = validate_base_ref(os.environ.get("BASE_REF", ""))
+              config_path = normalize_config_path(os.environ.get("CONFIG_PATH", ".agent-ci.json"))
+
+              patterns = load_patterns_from_base(base_ref, config_path)
+              norm_patterns = [norm_path(p) for p in patterns if norm_path(p)]
+              try:
+                  files = list_pr_paths(repo, pr_number)
+              except TruncatedPRFilesError as exc:
+                  update_pr_labels_best_effort(repo, pr_number)
+                  print(
+                      f"::error::{exc}; refusing to pass potentially truncated file listing. "
+                      f"Labeled needs-human and blocked merge."
+                  )
+                  return 1
+
+              hits = []
+              for rel in files:
+                  base = os.path.basename(rel)
+                  if any(
+                      fnmatch.fnmatchcase(rel, pat) or fnmatch.fnmatchcase(base, pat)
+                      for pat in norm_patterns
+                  ):
+                      hits.append(rel)
+
+              if hits:
+                  print("High-risk files matched:", hits)
+                  update_pr_labels_best_effort(repo, pr_number)
+                  print(
+                      f"::error::PR #{pr_number} touches {len(hits)} high-risk path(s) "
+                      f"({', '.join(hits)}); labeled needs-human and blocked merge."
+                  )
+                  return 1
+
+              print(
+                  f"Low-risk diff: 0 of {len(files)} changed path(s) matched protected patterns "
+                  f"from origin/{base_ref}:{config_path}."
+              )
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as exc:
+                  print(f"::error::Risk gate failed closed: {exc}", file=sys.stderr)
+                  sys.exit(1)
           PY
