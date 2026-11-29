@@ -509,10 +509,13 @@ class Orchestrator:
         pr_num = pr["number"]
         head_sha = pr.get("headRefOid") or ""
         head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner") or "")
+        pr_author = ((pr.get("author") or {}).get("login") or "")
         labels = {l["name"] for l in (pr.get("labels") or {}).get("nodes") or []}
         events: List[Dict[str, Any]] = []
 
-        # Security: strictly ignore fork PRs, drafts, and unmanaged PRs
+        # Security: strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
+        if pr_author not in cfg.allowed_actors:
+            return events
         if head_repo and head_repo.lower() != repo.lower():
             return events
         if pr.get("isDraft"):
@@ -676,6 +679,7 @@ class Orchestrator:
         pr: Dict[str, Any],
         cfg: RepoConfig,
     ) -> List[Dict[str, Any]]:
+        trusted_authors = cfg.allowed_actors | cfg.trusted_bots
         unresolved: List[Dict[str, Any]] = []
         for th in (pr.get("reviewThreads") or {}).get("nodes") or []:
             if th.get("isResolved") or th.get("isOutdated"):
@@ -683,19 +687,20 @@ class Orchestrator:
             comments = (th.get("comments") or {}).get("nodes") or []
             if not comments:
                 continue
-            authors = [((c.get("author") or {}).get("login") or "") for c in comments]
-            if any(a in cfg.allowed_actors or a.lower().endswith("[bot]") for a in authors):
+            trusted_comments = [
+                {
+                    "author": (c.get("author") or {}).get("login"),
+                    "body": (c.get("body") or "")[:800],
+                }
+                for c in comments
+                if ((c.get("author") or {}).get("login") or "") in trusted_authors
+            ]
+            if trusted_comments:
                 unresolved.append({
                     "thread_id": th["id"],
                     "path": th.get("path"),
                     "line": th.get("line"),
-                    "comments": [
-                        {
-                            "author": (c.get("author") or {}).get("login"),
-                            "body": (c.get("body") or "")[:800],
-                        }
-                        for c in comments
-                    ],
+                    "comments": trusted_comments,
                 })
         return unresolved
 
