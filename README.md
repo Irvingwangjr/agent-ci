@@ -46,12 +46,13 @@ agent-ci bootstrap \
   --repo Irvingwangjr/LapPulse \
   --local-path /path/to/LapPulse \
   --stack ios \
+  --control-ref <release-tag-or-full-commit-sha> \
   --apply-protection
 ```
 
 Supported `--stack` templates: `ios`, `node-xhs`, `go`, `python`.
 
-This creates `.agent-ci.json`, adds `.github/workflows/agent-ci-risk-gate.yml` (calling `Irvingwangjr/agent-ci`'s Reusable Workflow), syncs the 4 standard labels (`agent:ready`, `agent:auto-merge`, `agent:in-progress`, `needs-human`), optionally locks branch protection on Public/Pro repos, and registers the repo in `~/.config/agent-ci/repos.json`.
+This creates `.agent-ci.json`, adds `.github/workflows/agent-ci-risk-gate.yml` (calling `Irvingwangjr/agent-ci`'s Reusable Workflow pinned to `--control-ref`), syncs the 4 standard labels (`agent:ready`, `agent:auto-merge`, `agent:in-progress`, `needs-human`), optionally locks branch protection on Public/Pro repos, and registers the repo in `~/.config/agent-ci/repos.json`.
 
 ## Useful Commands
 
@@ -67,10 +68,16 @@ agent-ci poll --interval 60           # Run foreground polling loop
 ## Reusable GitHub Actions Workflows
 
 Any Public or Private repository can call:
-- `Irvingwangjr/agent-ci/.github/workflows/reusable-risk-gate.yml@main`
-- `Irvingwangjr/agent-ci/.github/workflows/reusable-ios-qa.yml@main`
-- `Irvingwangjr/agent-ci/.github/workflows/reusable-node-xhs.yml@main`
-- `Irvingwangjr/agent-ci/.github/workflows/reusable-go.yml@main`
+- `Irvingwangjr/agent-ci/.github/workflows/reusable-risk-gate.yml@<ref>`
+- `Irvingwangjr/agent-ci/.github/workflows/reusable-ios-qa.yml@<ref>`
+- `Irvingwangjr/agent-ci/.github/workflows/reusable-node-xhs.yml@<ref>`
+- `Irvingwangjr/agent-ci/.github/workflows/reusable-go.yml@<ref>`
+
+**Pinning recommendation**: Always pin `<ref>` (`{{CONTROL_REF}}` in `templates/caller-agent-ci.yml`, passed via `--control-ref` in `agent-ci bootstrap`) to an immutable **full 40-char commit SHA** or a **release tag** (e.g. `v0.1.0`) rather than mutable `@main` so upstream branch updates cannot silently alter workflow execution.
+
+**Enforcing the Risk Gate in Branch Protection**:
+- `reusable-risk-gate.yml` reads `high_risk_paths` strictly from the PR's base branch (`origin/<base_ref>:.agent-ci.json`, never from the PR head), inspects all paginated PR files including `previous_filename` on renames, labels `needs-human`, removes `agent:auto-merge`, and **exits non-zero (`1`)** on any match.
+- When invoked via `templates/caller-agent-ci.yml`, GitHub Actions publishes the Check Run as **`risk-gate / risk-gate`** (distinct from the local worker's `agy/risk-gate` commit status). Add `risk-gate / risk-gate` as a required status check in your branch protection / ruleset to block unreviewed merges of high-risk PRs (configure an admin/ruleset bypass or `enforce_admins: false` if humans should be able to merge approved high-risk PRs directly).
 
 ## Safe Self-Update CD (Opt-In)
 
