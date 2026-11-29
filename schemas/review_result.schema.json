@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "request_changes"],
+      "description": "Must be 'approve' when blocking_issues is empty, otherwise 'request_changes'."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise markdown summary of the review findings."
+    },
+    "blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Repo-relative file path from the PR diff." },
+          "line": { "type": "integer", "description": "1-based line number on the new file version, or 0 for general comments." },
+          "title": { "type": "string", "description": "Short issue headline." },
+          "body": { "type": "string", "description": "Detailed explanation of the bug/risk and concrete fix." }
+        },
+        "required": ["path", "line", "title", "body"]
+      }
+    },
+    "nits": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional non-blocking suggestions (posted in collapsible summary, never blocking threads)."
+    }
+  },
+  "required": ["verdict", "summary", "blocking_issues", "nits"]
+}

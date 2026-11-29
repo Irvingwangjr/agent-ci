@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "properties": {
+    "ready": {
+      "type": "boolean",
+      "description": "True if code and tests are cleanly committed on the current branch and ready for PR/push."
+    },
+    "pr_title": {
+      "type": "string",
+      "description": "Concise Conventional Commit style PR title."
+    },
+    "pr_body": {
+      "type": "string",
+      "description": "Markdown summary of what changed, why, and how it was tested."
+    },
+    "summary": {
+      "type": "string",
+      "description": "One-sentence summary of the outcome."
+    },
+    "addressed_threads": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional list of review thread IDs addressed in this fix round."
+    },
+    "needs_human_reason": {
+      "type": "string",
+      "description": "Required when ready=false; explains what clarification or manual action is needed."
+    }
+  },
+  "required": ["ready", "pr_title", "pr_body", "summary"]
+}

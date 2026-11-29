@@ -1,0 +1,13 @@
+name: Agent CI · Risk Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  risk-gate:
+    uses: {{CONTROL_REPO}}/.github/workflows/reusable-risk-gate.yml@main

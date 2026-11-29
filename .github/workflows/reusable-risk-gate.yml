@@ -1,0 +1,76 @@
+name: Reusable · Deterministic High-Risk Path Gate
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: "Path to .agent-ci.json in caller repo"
+        required: false
+        type: string
+        default: ".agent-ci.json"
+
+jobs:
+  risk-gate:
+    name: risk-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate high-risk file patterns
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+        run: |
+          python3 - <<'PY'
+          import fnmatch, json, os, subprocess, sys
+          from pathlib import Path
+
+          pr_number = os.environ.get("PR_NUMBER", "").strip()
+          if not pr_number:
+              print("Not a pull_request event; skipping risk gate.")
+              sys.exit(0)
+
+          cfg_file = Path(os.environ.get("CONFIG_PATH", ".agent-ci.json"))
+          patterns = [".github/workflows/*"]
+          if cfg_file.exists():
+              cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+              if "high_risk_paths" in cfg:
+                  patterns = list(cfg["high_risk_paths"])
+
+          out = subprocess.check_output(
+              ["gh", "pr", "view", pr_number, "--json", "files,labels"],
+              text=True,
+          )
+          data = json.loads(out)
+          def norm_path(p):
+              p = p.strip()
+              while p.startswith("./"):
+                  p = p[2:]
+              return p.lstrip("/")
+
+          files = [norm_path(f["path"]) for f in data.get("files") or []]
+          labels = {l["name"] for l in data.get("labels") or []}
+
+          hits = []
+          for rel in files:
+              base = os.path.basename(rel)
+              if any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(base, p) for p in patterns):
+                  hits.append(rel)
+
+          if hits:
+              print("High-risk files matched:", hits)
+              if "needs-human" not in labels:
+                  subprocess.run(["gh", "pr", "edit", pr_number, "--add-label", "needs-human"], check=False)
+              if "agent:auto-merge" in labels:
+                  subprocess.run(["gh", "pr", "edit", pr_number, "--remove-label", "agent:auto-merge"], check=False)
+              print("::warning::PR touches high-risk paths; labeled needs-human and blocked auto-merge.")
+          else:
+              print("Low-risk diff: 0 protected paths touched.")
+          PY

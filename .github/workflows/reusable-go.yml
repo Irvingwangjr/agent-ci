@@ -1,0 +1,29 @@
+name: Reusable · Go Verification
+
+on:
+  workflow_call:
+    inputs:
+      go_version:
+        required: false
+        type: string
+        default: "1.23"
+      working_directory:
+        required: false
+        type: string
+        default: "."
+
+jobs:
+  go-test:
+    name: go-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+      - run: go vet ./...
+      - run: go test -race ./...

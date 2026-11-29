@@ -1,0 +1,28 @@
+{
+  "stack": "python",
+  "default_branch": "main",
+  "allowed_actors": ["Irvingwangjr"],
+  "local_checks": [
+    "python3 -m unittest discover -s tests -v"
+  ],
+  "required_ci_checks": [
+    "ci-tests",
+    "agy/code-review",
+    "agy/risk-gate"
+  ],
+  "high_risk_paths": [
+    ".github/workflows/*",
+    "scripts/install.sh",
+    "agent_ci/github.py"
+  ],
+  "models": {
+    "dev": "gemini-4-neon-high",
+    "review": "claude-opus-5-5-high"
+  },
+  "max_rounds": 3,
+  "timeouts": {
+    "dev_seconds": 1200,
+    "review_seconds": 480,
+    "local_check_seconds": 600
+  }
+}

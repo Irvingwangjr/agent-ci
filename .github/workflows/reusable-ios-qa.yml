@@ -1,0 +1,70 @@
+name: Reusable · iOS CI (Preflight, XCTest & Visual QA)
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "Xcode target / app folder name"
+        required: true
+        type: string
+      app_slug:
+        description: "Slug for DerivedData temp directory"
+        required: true
+        type: string
+      runner:
+        description: "macOS runner label"
+        required: false
+        type: string
+        default: "macos-15"
+
+jobs:
+  test-and-visual-qa:
+    name: test-and-visual-qa
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 25
+    env:
+      APP_NAME: ${{ inputs.app_name }}
+      DERIVED_DATA: /tmp/${{ inputs.app_slug }}_ci_dd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | grep -v beta | sort -V | tail -n 1)
+          if [ -z "$LATEST_XCODE" ]; then
+            LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          fi
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Generate Xcode project if needed
+        run: |
+          if [ ! -d "${APP_NAME}.xcodeproj" ]; then
+            command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+            xcodegen generate
+          fi
+
+      - name: Static Preflight & TEST_PLAN 100% Gate
+        run: |
+          for f in "${APP_NAME}"/Resources/*.lproj/*.strings; do
+            plutil -lint "$f"
+          done
+          plutil -lint "${APP_NAME}/Info.plist"
+          test -f "TEST_PLAN.md"
+          if grep -nE '^[[:space:]]*- \[ \]|⚠️' TEST_PLAN.md; then
+            echo "ERROR: TEST_PLAN.md has uncovered items!" >&2
+            exit 1
+          fi
+
+      - name: Run Unit Suite & Simulator Visual QA
+        run: |
+          chmod +x scripts/sim_visual_qa.sh
+          QA_OUT_DIR="build/qa_screenshots" ./scripts/sim_visual_qa.sh
+
+      - name: Upload Simulator QA Screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-visual-qa-screenshots
+          path: build/qa_screenshots/
+          retention-days: 14

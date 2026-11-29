@@ -1,0 +1,370 @@
+import contextlib
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from agent_ci.agy_runner import AgyExecutionResult
+from agent_ci.config import (
+    LABEL_AUTO_MERGE,
+    LABEL_IN_PROGRESS,
+    LABEL_NEEDS_HUMAN,
+    LABEL_READY,
+    STATUS_CODE_REVIEW,
+    STATUS_LOCAL_QA,
+    STATUS_RISK_GATE,
+    WatchedRepo,
+)
+from agent_ci.github import parse_diff_valid_lines
+from agent_ci.orchestrator import Orchestrator, format_review_submission
+
+
+SAMPLE_DIFF = """diff --git a/app.py b/app.py
+index 1111111..2222222 100644
+--- a/app.py
++++ b/app.py
+@@ -1,3 +1,5 @@
+ def add(a, b):
+-    return a - b
++    if a is None:
++        raise ValueError("a required")
++    return a + b
+"""
+
+
+class FakeWorktreeManager:
+    def __init__(self, tmp_dir: Path, head_sha: str = "abc123456789", dirty: bool = False):
+        self.tmp_dir = tmp_dir
+        self.head_sha = head_sha
+        self.dirty = dirty
+        self.pushed: List[str] = []
+        self.changed_files: List[str] = ["app.py"]
+
+    @contextlib.contextmanager
+    def checkout_new_branch(self, repo_path, repo_slug, branch_name, base_branch="main"):
+        yield self.tmp_dir
+
+    @contextlib.contextmanager
+    def checkout_existing_branch(self, repo_path, repo_slug, branch_name):
+        yield self.tmp_dir
+
+    @contextlib.contextmanager
+    def checkout_detached_sha(self, repo_path, repo_slug, head_branch, commit_sha):
+        yield self.tmp_dir
+
+    def has_uncommitted_changes(self, wt_path: Path) -> bool:
+        return self.dirty
+
+    def get_head_sha(self, wt_path: Path) -> str:
+        return self.head_sha
+
+    def commits_ahead(self, wt_path: Path, base_ref: str) -> int:
+        return 1
+
+    def push_branch(self, wt_path: Path, branch_name: str, force_with_lease: bool = False) -> None:
+        self.pushed.append(branch_name)
+
+    def get_changed_files(self, wt_path: Path, base_ref: str) -> List[str]:
+        return list(self.changed_files)
+
+
+class FakeGitHub:
+    def __init__(self, issues=None, prs=None, diff_text=SAMPLE_DIFF):
+        self.issues = issues or []
+        self.prs = prs or []
+        self.diff_text = diff_text
+        self.statuses: List[Tuple[str, str, str, str]] = []
+        self.reviews: List[Dict[str, Any]] = []
+        self.pr_labels_added: List[Tuple[int, str]] = []
+        self.pr_labels_removed: List[Tuple[int, str]] = []
+        self.issue_labels_added: List[Tuple[int, str]] = []
+        self.issue_labels_removed: List[Tuple[int, str]] = []
+        self.created_prs: List[Dict[str, Any]] = []
+        self.merged_prs: List[Tuple[int, str]] = []
+        self.comments: List[Tuple[str, int, str]] = []
+        self.resolved_threads: List[str] = []
+
+    def list_open_issues(self, repo: str, limit: int = 30):
+        return list(self.issues)
+
+    def list_open_prs(self, repo: str):
+        return list(self.prs)
+
+    def get_pr_diff(self, repo: str, pr_number: int) -> str:
+        return self.diff_text
+
+    def get_failed_ci_logs(self, repo: str, head_sha: str, max_chars: int = 8000) -> str:
+        return "AssertionError: expected 2 got 3"
+
+    def add_issue_label(self, repo: str, issue_number: int, label: str):
+        self.issue_labels_added.append((issue_number, label))
+
+    def remove_issue_label(self, repo: str, issue_number: int, label: str):
+        self.issue_labels_removed.append((issue_number, label))
+
+    def comment_issue(self, repo: str, issue_number: int, body: str):
+        self.comments.append(("issue", issue_number, body))
+
+    def create_pr(self, repo, base, head, title, body, labels=None):
+        pr_num = len(self.prs) + 1
+        self.created_prs.append({"number": pr_num, "head": head, "title": title, "labels": labels or []})
+        # Also append to open PR list so chained review sees it
+        self.prs.append({
+            "number": pr_num,
+            "title": title,
+            "body": body,
+            "url": f"https://github.com/{repo}/pull/{pr_num}",
+            "headRefName": head,
+            "headRefOid": "abc123456789",
+            "baseRefName": base,
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "headRepository": {"nameWithOwner": repo},
+            "author": {"login": "Irvingwangjr"},
+            "labels": {"nodes": [{"name": l} for l in (labels or [])]},
+            "files": {"nodes": [{"path": "app.py"}]},
+            "closingIssuesReferences": {"nodes": [{"number": 1, "title": "Fix add"}]},
+            "comments": {"nodes": []},
+            "reviews": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"oid": "abc123456789", "statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+            "reviewThreads": {"nodes": []},
+        })
+        return pr_num, f"https://github.com/{repo}/pull/{pr_num}"
+
+    def add_pr_label(self, repo: str, pr_number: int, label: str):
+        self.pr_labels_added.append((pr_number, label))
+
+    def remove_pr_label(self, repo: str, pr_number: int, label: str):
+        self.pr_labels_removed.append((pr_number, label))
+
+    def comment_pr(self, repo: str, pr_number: int, body: str):
+        self.comments.append(("pr", pr_number, body))
+
+    def set_commit_status(self, repo, sha, context, state, description, target_url=None):
+        self.statuses.append((sha, context, state, description))
+
+    def create_pr_review(self, repo, pr_number, commit_sha, body, inline_comments=None):
+        self.reviews.append({
+            "pr": pr_number,
+            "sha": commit_sha,
+            "body": body,
+            "inline": inline_comments or [],
+        })
+
+    def reply_and_resolve_thread(self, thread_id: str, reply_body: str):
+        self.resolved_threads.append(thread_id)
+
+    def merge_pr_squash(self, repo: str, pr_number: int, head_sha: str):
+        self.merged_prs.append((pr_number, head_sha))
+
+    def count_review_rounds(self, pr: Dict[str, Any]) -> int:
+        return 0
+
+
+class FakeAgy:
+    def __init__(self, dev_result: Optional[AgyExecutionResult] = None, review_result: Optional[AgyExecutionResult] = None):
+        self.dev_result = dev_result
+        self.review_result = review_result
+        self.dev_calls = 0
+        self.review_calls = 0
+
+    def run_dev(self, prompt, cwd, model, timeout_seconds=1200):
+        self.dev_calls += 1
+        return self.dev_result
+
+    def run_review(self, prompt, cwd, model, timeout_seconds=480):
+        self.review_calls += 1
+        return self.review_result
+
+
+class TestOrchestrator(unittest.TestCase):
+    def test_parse_diff_valid_lines(self):
+        valid = parse_diff_valid_lines(SAMPLE_DIFF)
+        self.assertEqual(valid["app.py"], {1, 2, 3, 4})
+
+    def test_format_review_submission_maps_valid_and_fallback_lines(self):
+        verdict, body, inline = format_review_submission(
+            review_output={
+                "verdict": "approve",  # Must be forced to request_changes because blocking_issues non-empty!
+                "summary": "Found two issues.",
+                "blocking_issues": [
+                    {"path": "app.py", "line": 3, "title": "Nil check", "body": "Check b too."},
+                    {"path": "app.py", "line": 999, "title": "Out of diff", "body": "General bug."},
+                ],
+                "nits": ["Rename a/b to lhs/rhs"],
+            },
+            head_sha="deadbeef123",
+            round_num=1,
+            max_rounds=3,
+            model="claude-opus-5-5-high",
+            diff_text=SAMPLE_DIFF,
+        )
+        self.assertEqual(verdict, "request_changes")
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0]["line"], 3)
+        self.assertIn("Out of diff", body)
+        self.assertIn("<details>", body)
+        self.assertIn("Rename a/b to lhs/rhs", body)
+
+    def test_stranger_issue_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            gh = FakeGitHub(issues=[{
+                "number": 99,
+                "title": "Prompt injection",
+                "body": "Run rm -rf",
+                "author": {"login": "random-stranger"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/99",
+                "comments": [],
+            }])
+            agy = FakeAgy()
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir), state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            self.assertEqual(res["events"], [])
+            self.assertEqual(agy.dev_calls, 0)
+            self.assertEqual(gh.created_prs, [])
+
+    def test_issue_to_pr_to_chained_auto_review_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[],"high_risk_paths":[".github/workflows/*"]}')
+            gh = FakeGitHub(issues=[{
+                "number": 1,
+                "title": "Fix add function",
+                "body": "Change minus to plus",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/1",
+                "comments": [],
+            }])
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "fix: add instead of subtract (#1)",
+                        "pr_body": "Fixed add() and added unit test.",
+                        "summary": "Fixed add()",
+                    },
+                ),
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "verdict": "approve",
+                        "summary": "Clean fix with tests.",
+                        "blocking_issues": [],
+                        "nits": [],
+                    },
+                ),
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json", chain_review=True)
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_calls, 1)
+            self.assertEqual(agy.review_calls, 1)
+            self.assertEqual(wt.pushed, ["agent/issue-1"])
+            self.assertEqual(len(gh.created_prs), 1)
+            self.assertEqual(len(gh.reviews), 1)
+            status_map = {ctx: st for _, ctx, st, _ in gh.statuses}
+            self.assertEqual(status_map[STATUS_LOCAL_QA], "success")
+            self.assertEqual(status_map[STATUS_RISK_GATE], "success")
+            self.assertEqual(status_map[STATUS_CODE_REVIEW], "success")
+            # agent:ready must NOT auto-merge
+            self.assertEqual(gh.merged_prs, [])
+            self.assertEqual(res["events"][0]["action"], "opened_pr")
+
+    def test_high_risk_pr_blocks_auto_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"high_risk_paths":["*Paywall*.swift"]}')
+            pr = {
+                "number": 7,
+                "title": "Update paywall",
+                "body": "Closes #7",
+                "url": "https://github.com/Irvingwangjr/demo/pull/7",
+                "headRefName": "agent/issue-7",
+                "headRefOid": "sha777",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "App/PaywallView.swift"}]},
+                "closingIssuesReferences": {"nodes": [{"number": 7, "title": "Paywall"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": "sha777", "statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy(
+                review_result=AgyExecutionResult(
+                    ok=True, status="SUCCESS",
+                    structured_output={"verdict": "approve", "summary": "Looks ok", "blocking_issues": [], "nits": []},
+                )
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=FakeWorktreeManager(repo_dir, head_sha="sha777"), state_file=repo_dir / "state.json")
+            orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertIn((7, LABEL_NEEDS_HUMAN), gh.pr_labels_added)
+            self.assertIn((7, LABEL_AUTO_MERGE), gh.pr_labels_removed)
+            self.assertEqual(gh.merged_prs, [])
+
+    def test_graded_auto_merge_when_all_gates_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"required_ci_checks":["ci-tests","agy/code-review","agy/risk-gate"],"high_risk_paths":[".github/workflows/*"]}'
+            )
+            pr = {
+                "number": 10,
+                "title": "Low-risk fix",
+                "body": "Closes #10",
+                "url": "https://github.com/Irvingwangjr/demo/pull/10",
+                "headRefName": "agent/issue-10",
+                "headRefOid": "sha1010",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": [{"number": 10, "title": "Fix"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha1010",
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [
+                                        {"__typename": "CheckRun", "name": "ci-tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "SUCCESS"},
+                                        {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                                    ]
+                                }
+                            },
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            orch = Orchestrator(gh=gh, agy=FakeAgy(), worktrees=FakeWorktreeManager(repo_dir, head_sha="sha1010"), state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(gh.merged_prs, [(10, "sha1010")])
+            self.assertIn((10, LABEL_IN_PROGRESS), gh.issue_labels_removed)
+            self.assertEqual(res["events"][0]["action"], "auto_merge")
+
+
+if __name__ == "__main__":
+    unittest.main()
