@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import SCHEMAS_DIR
 
@@ -58,7 +59,6 @@ def _extract_json_object_from_text(text: str) -> Dict[str, Any]:
         pass
 
     # Prefer the last fenced ```json ... ``` or ``` ... ``` block
-    import re
     fenced = re.findall(r"```(?:json)?\s*\n(.*?)```", s, flags=re.DOTALL | re.IGNORECASE)
     for block in reversed(fenced):
         try:
@@ -84,6 +84,45 @@ def _extract_json_object_from_text(text: str) -> Dict[str, Any]:
         except json.JSONDecodeError:
             idx = brace + 1
     return last_dict
+
+
+def validate_against_schema(payload: Any, schema_path: Path) -> Tuple[bool, str]:
+    """Validate extracted dict against top-level required keys, types, and enums from schema."""
+    if not isinstance(payload, dict) or not payload:
+        return False, "payload is not a non-empty JSON object"
+    if not schema_path.exists():
+        return True, ""
+    try:
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True, ""
+
+    required = schema.get("required") or []
+    missing = [k for k in required if k not in payload]
+    if missing:
+        return False, f"missing required schema keys: {missing}"
+
+    props = schema.get("properties") or {}
+    type_map = {
+        "string": str,
+        "boolean": bool,
+        "integer": int,
+        "array": list,
+        "object": dict,
+    }
+    for key, spec in props.items():
+        if key not in payload:
+            continue
+        val = payload[key]
+        expected_type = spec.get("type")
+        if expected_type in type_map:
+            if expected_type == "integer" and isinstance(val, bool):
+                return False, f"field '{key}' expected integer, got bool"
+            if not isinstance(val, type_map[expected_type]):
+                return False, f"field '{key}' expected {expected_type}, got {type(val).__name__}"
+        if "enum" in spec and val not in spec["enum"]:
+            return False, f"field '{key}' value {val!r} not in enum {spec['enum']}"
+    return True, ""
 
 
 def _extract_json_envelope(stdout: str) -> Dict[str, Any]:
@@ -204,10 +243,11 @@ class AgyRunner:
         if not isinstance(structured, dict) or not structured:
             structured = _extract_json_object_from_text(raw_resp)
 
-        ok = status.upper() == "SUCCESS" and isinstance(structured, dict) and bool(structured)
+        schema_ok, schema_err = validate_against_schema(structured, schema_path)
+        ok = status.upper() == "SUCCESS" and schema_ok
         err = str(envelope.get("error") or "")
         if not ok and not err:
-            err = f"agy returned status={status} without valid structured_output"
+            err = f"agy returned status={status} with invalid structured_output ({schema_err})"
 
         return AgyExecutionResult(
             ok=ok,

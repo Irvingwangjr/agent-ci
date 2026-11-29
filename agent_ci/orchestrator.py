@@ -226,9 +226,9 @@ def format_review_submission(
     """Convert structured review JSON into (verdict, summary_body, valid_inline_comments)."""
     blocking = list(review_output.get("blocking_issues") or [])
     nits = list(review_output.get("nits") or [])
-    verdict = "request_changes" if blocking else str(review_output.get("verdict") or "approve")
-    if verdict not in ("approve", "request_changes"):
-        verdict = "request_changes" if blocking else "approve"
+    raw_verdict = str(review_output.get("verdict") or "")
+    # Fail closed: only approve when explicitly "approve" AND zero blocking issues
+    verdict = "approve" if (raw_verdict == "approve" and not blocking) else "request_changes"
 
     valid_lines = parse_diff_valid_lines(diff_text)
     inline_comments: List[Dict[str, Any]] = []

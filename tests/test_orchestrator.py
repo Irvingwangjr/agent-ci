@@ -241,6 +241,22 @@ class TestOrchestrator(unittest.TestCase):
         self.assertIn("<details>", body)
         self.assertIn("Rename a/b to lhs/rhs", body)
 
+    def test_format_review_submission_fails_closed_and_formats_dict_nits(self):
+        verdict, body, _ = format_review_submission(
+            review_output={
+                "summary": "Missing verdict.",
+                "blocking_issues": [],
+                "nits": [{"path": "README.md", "line": 10, "title": "Docs", "fix": "Add example."}],
+            },
+            head_sha="deadbeef123",
+            round_num=1,
+            max_rounds=3,
+            model="claude-opus-5-5-high",
+            diff_text=SAMPLE_DIFF,
+        )
+        self.assertEqual(verdict, "request_changes")
+        self.assertIn("`README.md:10` **Docs**: Add example.", body)
+
     def test_stranger_issue_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = Path(tmp)

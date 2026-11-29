@@ -86,6 +86,21 @@ class TestAgyRunner(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(res.structured_output["ready"], True)
 
+    def test_arbitrary_prose_dict_rejected_by_schema_validation(self):
+        runner = AgyRunner(agy_bin="/bin/echo")
+        fake_stdout = json.dumps({
+            "conversation_id": "conv-bad",
+            "status": "SUCCESS",
+            "response": 'I looked at {"labels": ["agent:ready"]} in the diff and finished.',
+            "duration_seconds": 2.0,
+        })
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_stdout, stderr="")
+        with mock.patch("agent_ci.agy_runner.resolve_agy_binary", return_value="/bin/echo"), \
+             mock.patch("subprocess.run", return_value=fake_proc):
+            res = runner.run_review("review", Path("/tmp"), "claude-opus-5-5-high")
+        self.assertFalse(res.ok)
+        self.assertIn("missing required schema keys", res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

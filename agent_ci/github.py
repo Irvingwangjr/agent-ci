@@ -139,13 +139,27 @@ def parse_diff_valid_lines(diff_text: str) -> Dict[str, Set[int]]:
     return valid
 
 
+TRANSIENT_GH_ERROR_RE = re.compile(
+    r"(?i)\b(?:http\s+50[234]|status\s+code:\s*50[234]|bad\s+gateway|service\s+unavailable|"
+    r"gateway\s+timeout|connection\s+reset|unexpected\s+eof|i/o\s+timeout|tls\s+handshake\s+timeout)\b"
+)
+
+
 class GitHubClient:
     """Thin wrapper over `gh` CLI for GitHub Issues, PRs, Reviews, Statuses, and Merging."""
 
-    def run_gh(self, args: List[str], input_data: Optional[str] = None, check: bool = True, retries: int = 3) -> str:
-        transient_tokens = ("502", "503", "504", "gateway timeout", "connection reset", "eof", "timed out")
+    def run_gh(
+        self,
+        args: List[str],
+        input_data: Optional[str] = None,
+        check: bool = True,
+        retry_transient: bool = False,
+        retries: int = 3,
+    ) -> str:
+        """Execute a `gh` command; only retry transient 5xx/network errors when caller marks it idempotent."""
+        attempts = retries if retry_transient else 1
         last_proc = None
-        for attempt in range(retries):
+        for attempt in range(attempts):
             proc = subprocess.run(
                 ["gh"] + args,
                 input=input_data,
@@ -155,8 +169,7 @@ class GitHubClient:
             last_proc = proc
             if proc.returncode == 0:
                 return proc.stdout
-            err_low = proc.stderr.lower()
-            if attempt < retries - 1 and any(tok in err_low for tok in transient_tokens):
+            if attempt < attempts - 1 and TRANSIENT_GH_ERROR_RE.search(proc.stderr or ""):
                 time.sleep(2 * (attempt + 1))
                 continue
             break
@@ -165,11 +178,11 @@ class GitHubClient:
         return last_proc.stdout if last_proc is not None else ""
 
     def get_authenticated_user(self) -> str:
-        out = self.run_gh(["api", "user", "--jq", ".login"])
+        out = self.run_gh(["api", "user", "--jq", ".login"], retry_transient=True)
         return out.strip()
 
     def get_repo_info(self, repo: str) -> Dict[str, Any]:
-        out = self.run_gh(["api", f"repos/{repo}"])
+        out = self.run_gh(["api", f"repos/{repo}"], retry_transient=True)
         return json.loads(out)
 
     def ensure_labels(self, repo: str) -> None:
@@ -180,7 +193,7 @@ class GitHubClient:
                 "--color", color,
                 "--description", desc,
                 "--force",
-            ])
+            ], retry_transient=True)
 
     def list_open_issues(self, repo: str, limit: int = 30) -> List[Dict[str, Any]]:
         out = self.run_gh([
@@ -189,7 +202,7 @@ class GitHubClient:
             "--state", "open",
             "--limit", str(limit),
             "--json", "number,title,body,author,labels,url,updatedAt,comments",
-        ])
+        ], retry_transient=True)
         return json.loads(out)
 
     def list_open_prs(self, repo: str) -> List[Dict[str, Any]]:
@@ -199,12 +212,12 @@ class GitHubClient:
             "-f", f"query={PR_GRAPHQL}",
             "-f", f"owner={owner}",
             "-f", f"name={name}",
-        ])
+        ], retry_transient=True)
         data = json.loads(out)
         return data["data"]["repository"]["pullRequests"]["nodes"]
 
     def get_pr_diff(self, repo: str, pr_number: int) -> str:
-        return self.run_gh(["pr", "diff", str(pr_number), "--repo", repo])
+        return self.run_gh(["pr", "diff", str(pr_number), "--repo", repo], retry_transient=True)
 
     def get_failed_ci_logs(self, repo: str, head_sha: str, max_chars: int = 8000) -> str:
         """Fetch concise failed job logs for workflow runs matching head_sha."""
@@ -212,7 +225,7 @@ class GitHubClient:
             runs_raw = self.run_gh([
                 "api", f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=10",
                 "--jq", ".workflow_runs[] | select(.conclusion == \"failure\" or .conclusion == \"timed_out\") | .id",
-            ])
+            ], retry_transient=True)
         except Exception:
             return ""
         run_ids = [line.strip() for line in runs_raw.splitlines() if line.strip()]
@@ -232,6 +245,7 @@ class GitHubClient:
         self.run_gh(
             ["api", "-X", "POST", f"repos/{repo}/issues/{issue_number}/labels", "--input", "-"],
             input_data=json.dumps({"labels": [label]}),
+            retry_transient=True,
         )
 
     def remove_issue_label(self, repo: str, issue_number: int, label: str) -> None:
@@ -239,6 +253,7 @@ class GitHubClient:
         self.run_gh(
             ["api", "-X", "DELETE", f"repos/{repo}/issues/{issue_number}/labels/{encoded}"],
             check=False,
+            retry_transient=True,
         )
 
     def comment_issue(self, repo: str, issue_number: int, body: str) -> None:
@@ -301,6 +316,7 @@ class GitHubClient:
                 "--input", "-",
             ],
             input_data=json.dumps(payload),
+            retry_transient=True,
         )
 
     def create_pr_review(
