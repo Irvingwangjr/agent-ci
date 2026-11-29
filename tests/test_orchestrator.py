@@ -1,4 +1,5 @@
 import contextlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ from agent_ci.config import (
 )
 from agent_ci.github import parse_diff_valid_lines
 from agent_ci.orchestrator import Orchestrator, format_review_submission
+from agent_ci.worktree import TransientGitNetworkError
 
 
 SAMPLE_DIFF = """diff --git a/app.py b/app.py
@@ -918,6 +920,50 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(len(reached), 3)
             self.assertEqual(len(gh.created_prs), 3)
             self.assertEqual(res["workers"], 3)
+
+    def test_fix_round_restores_state_on_transient_git_network_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"high_risk_paths":[]}')
+            pr = {
+                "number": 33,
+                "title": "Needs fix",
+                "body": "Closes #33",
+                "url": "https://github.com/Irvingwangjr/demo/pull/33",
+                "headRefName": "agent/issue-33",
+                "headRefOid": "sha33",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "Irvingwangjr/demo"},
+                "author": {"login": "Irvingwangjr"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": [{"number": 33, "title": "Fix"}]},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {"nodes": [{"commit": {"oid": "sha33", "statusCheckRollup": {"contexts": {"nodes": [
+                    {"__typename": "StatusContext", "context": STATUS_CODE_REVIEW, "state": "FAILURE"},
+                    {"__typename": "StatusContext", "context": STATUS_RISK_GATE, "state": "SUCCESS"},
+                ]}}}}]},
+                "reviewThreads": {"nodes": []},
+            }
+
+            class FlakyWorktree(FakeWorktreeManager):
+                @contextlib.contextmanager
+                def checkout_existing_branch(self, repo_path, repo_slug, branch_name):
+                    raise TransientGitNetworkError("Empty reply from server")
+                    yield self.tmp_dir
+
+            gh = FakeGitHub(prs=[pr])
+            state_file = repo_dir / "state.json"
+            orch = Orchestrator(gh=gh, agy=FakeAgy(), worktrees=FlakyWorktree(repo_dir), state_file=state_file, max_workers=1)
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            actions = [e["action"] for e in res["events"]]
+            self.assertIn("fix_transient_network_retry", actions)
+            self.assertEqual(gh.pr_labels_added, [])
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["pr_fix_rounds"]["Irvingwangjr/demo#PR33"]["rounds"], 0)
 
 
 if __name__ == "__main__":

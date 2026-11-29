@@ -920,46 +920,54 @@ class Orchestrator:
         ) else ""
 
         prompt = build_fix_prompt(repo, pr, unresolved, failed_checks, failed_logs, next_round, cfg)
+        prev_fix_meta = dict(fix_meta)
         with self._state_lock:
             state.setdefault("pr_fix_rounds", {})[pr_key] = {"rounds": next_round, "last_sig": sig, "ts": int(time.time())}
 
-        with self.worktrees.checkout_existing_branch(entry.local_path, repo, head_branch) as wt:
-            before_sha = self.worktrees.get_head_sha(wt)
-            res = self.agy.run_dev(
-                prompt=prompt,
-                cwd=wt,
-                model=cfg.dev_model,
-                timeout_seconds=cfg.dev_timeout_seconds,
-            )
-            if not res.ok or not res.structured_output.get("ready"):
-                reason = res.structured_output.get("needs_human_reason") or res.error or "Dev agent marked not ready"
-                self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
-                self.gh.comment_pr(
-                    repo, pr_num,
-                    f"⚠️ Automated fix round {next_round} could not proceed: {reason}\nAdded `{LABEL_NEEDS_HUMAN}`.",
+        try:
+            with self.worktrees.checkout_existing_branch(entry.local_path, repo, head_branch) as wt:
+                before_sha = self.worktrees.get_head_sha(wt)
+                res = self.agy.run_dev(
+                    prompt=prompt,
+                    cwd=wt,
+                    model=cfg.dev_model,
+                    timeout_seconds=cfg.dev_timeout_seconds,
                 )
-                return {"repo": repo, "pr": pr_num, "action": "fix_not_ready", "reason": reason}
+                if not res.ok or not res.structured_output.get("ready"):
+                    reason = res.structured_output.get("needs_human_reason") or res.error or "Dev agent marked not ready"
+                    self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
+                    self.gh.comment_pr(
+                        repo, pr_num,
+                        f"⚠️ Automated fix round {next_round} could not proceed: {reason}\nAdded `{LABEL_NEEDS_HUMAN}`.",
+                    )
+                    return {"repo": repo, "pr": pr_num, "action": "fix_not_ready", "reason": reason}
 
-            checks_ok, checks_log = self._run_stack_checks(cfg, wt)
-            if not checks_ok:
-                self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
-                self.gh.comment_pr(
-                    repo, pr_num,
-                    f"⚠️ Local checks failed after fix round {next_round}:\n```\n{checks_log[-2500:]}\n```\n"
-                    f"Added `{LABEL_NEEDS_HUMAN}`.",
-                )
-                return {"repo": repo, "pr": pr_num, "action": "fix_local_checks_failed"}
+                checks_ok, checks_log = self._run_stack_checks(cfg, wt)
+                if not checks_ok:
+                    self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
+                    self.gh.comment_pr(
+                        repo, pr_num,
+                        f"⚠️ Local checks failed after fix round {next_round}:\n```\n{checks_log[-2500:]}\n```\n"
+                        f"Added `{LABEL_NEEDS_HUMAN}`.",
+                    )
+                    return {"repo": repo, "pr": pr_num, "action": "fix_local_checks_failed"}
 
-            after_sha = self.worktrees.get_head_sha(wt)
-            if after_sha == before_sha:
-                self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
-                self.gh.comment_pr(
-                    repo, pr_num,
-                    f"⚠️ Fix round {next_round} produced no new commit. Added `{LABEL_NEEDS_HUMAN}`.",
-                )
-                return {"repo": repo, "pr": pr_num, "action": "fix_no_commit"}
+                after_sha = self.worktrees.get_head_sha(wt)
+                if after_sha == before_sha:
+                    self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
+                    self.gh.comment_pr(
+                        repo, pr_num,
+                        f"⚠️ Fix round {next_round} produced no new commit. Added `{LABEL_NEEDS_HUMAN}`.",
+                    )
+                    return {"repo": repo, "pr": pr_num, "action": "fix_no_commit"}
 
-            self.worktrees.push_branch(wt, head_branch)
+                self.worktrees.push_branch(wt, head_branch)
+        except TransientGitNetworkError as exc:
+            # Restore prior round counter & signature so the next tick retries cleanly
+            with self._state_lock:
+                state.setdefault("pr_fix_rounds", {})[pr_key] = prev_fix_meta
+                save_json(self.state_file, state)
+            return {"repo": repo, "pr": pr_num, "action": "fix_transient_network_retry", "error": str(exc)}
 
         self.gh.set_commit_status(
             repo, after_sha, STATUS_LOCAL_QA, "success",

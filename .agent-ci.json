@@ -9,7 +9,10 @@
     "ci-tests",
     "agy/code-review"
   ],
-  "high_risk_paths": [],
+  "high_risk_paths": [
+    ".github/workflows/*",
+    "scripts/install.sh"
+  ],
   "models": {
     "dev": "gemini-4-neon-medium",
     "review": "claude-sonnet-5-5-medium"
