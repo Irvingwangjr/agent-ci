@@ -437,6 +437,39 @@ class Orchestrator:
                 "new_sha": remote_sha,
             }
 
+        # Verify remote_sha inside an isolated detached worktree BEFORE touching primary checkout.
+        # This guarantees we never need `git reset --hard` on the user's checkout and never risk
+        # wiping edits made while verification is running.
+        if cfg.cd_post_pull_verify:
+            with self.worktrees.checkout_detached_sha(
+                repo_path, f"{entry.repo}-cd", branch, remote_sha
+            ) as verify_wt:
+                ok, verify_log = run_local_checks(
+                    cfg.cd_post_pull_verify,
+                    verify_wt,
+                    timeout_seconds=cfg.local_check_timeout_seconds,
+                )
+            if not ok:
+                return {
+                    "repo": entry.repo,
+                    "action": "cd_verify_failed",
+                    "old_sha": old_sha,
+                    "failed_sha": remote_sha,
+                    "error": verify_log[-1000:],
+                }
+
+        # Re-verify branch & clean tree immediately before fast-forwarding
+        if (
+            self.worktrees.get_current_branch(repo_path) != branch
+            or self.worktrees.has_uncommitted_changes(repo_path)
+        ):
+            return {
+                "repo": entry.repo,
+                "action": "cd_skipped_dirty_after_verify",
+                "old_sha": old_sha,
+                "remote_sha": remote_sha,
+            }
+
         if not self.worktrees.fast_forward_pull(repo_path, branch):
             return {
                 "repo": entry.repo,
@@ -446,22 +479,6 @@ class Orchestrator:
             }
 
         new_sha = self.worktrees.get_ref_sha(repo_path, "HEAD")
-
-        if cfg.cd_post_pull_verify:
-            ok, verify_log = run_local_checks(
-                cfg.cd_post_pull_verify,
-                repo_path,
-                timeout_seconds=cfg.local_check_timeout_seconds,
-            )
-            if not ok:
-                self.worktrees.hard_reset(repo_path, old_sha)
-                return {
-                    "repo": entry.repo,
-                    "action": "cd_rolled_back",
-                    "old_sha": old_sha,
-                    "failed_sha": new_sha,
-                    "error": verify_log[-1000:],
-                }
 
         post_ok = True
         post_log = ""

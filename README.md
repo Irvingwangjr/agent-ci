@@ -84,7 +84,7 @@ Repositories (including `agent-ci` itself) can opt into safe local fast-forward 
 }
 ```
 
-Guardrails: only pulls when the local repo is cleanly on `default_branch` (`git status --porcelain` empty), uses `--ff-only`, and **automatically rolls back (`git reset --hard <old_sha>`)** if any `post_pull_verify` command fails.
+Guardrails: only pulls when the local repo is cleanly on `default_branch` (`git status --porcelain` empty), verifies `origin/<default_branch>` in an isolated detached worktree **before** fast-forwarding (`--ff-only`), and never runs `git reset --hard` on your working tree.
 
 ## Security Guardrails
 - **Allowlist-only execution**: Issues and comments from accounts outside `allowed_actors` are strictly ignored.

@@ -10,7 +10,8 @@
     "agy/code-review"
   ],
   "high_risk_paths": [
-    ".github/workflows/*"
+    ".github/workflows/*",
+    ".agent-ci.json"
   ],
   "models": {
     "dev": "gemini-4-neon-high",

@@ -11,8 +11,13 @@
   ],
   "high_risk_paths": [
     ".github/workflows/*",
+    ".agent-ci.json",
+    "agents/*",
     "scripts/install.sh",
-    "agent_ci/github.py"
+    "agent_ci/github.py",
+    "agent_ci/orchestrator.py",
+    "agent_ci/config.py",
+    "agent_ci/agy_runner.py"
   ],
   "models": {
     "dev": "gemini-4-neon-high",

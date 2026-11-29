@@ -453,7 +453,7 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(res_branch["events"], [])
             self.assertEqual(wt_branch.pulled, [])
 
-    def test_cd_rolls_back_when_post_pull_verify_fails(self):
+    def test_cd_aborts_before_pull_when_verify_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir = Path(tmp)
             (repo_dir / ".agent-ci.json").write_text(
@@ -463,8 +463,9 @@ class TestOrchestrator(unittest.TestCase):
             orch = Orchestrator(gh=FakeGitHub(), agy=FakeAgy(), worktrees=wt, state_file=repo_dir / "state.json")
             res = orch.run_once([WatchedRepo("Irvingwangjr/agent-ci", repo_dir)])
 
-            self.assertEqual(res["events"][0]["action"], "cd_rolled_back")
-            self.assertEqual(wt.reset_to, ["old111"])
+            self.assertEqual(res["events"][0]["action"], "cd_verify_failed")
+            self.assertEqual(wt.pulled, [])
+            self.assertEqual(wt.reset_to, [])
             self.assertEqual(wt.head_sha, "old111")
 
 
