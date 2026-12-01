@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -20,22 +19,15 @@ from .config import (
     DEFAULT_STATE_FILE,
     load_json,
     load_watched_repos,
+    parse_github_remote_repo,
     register_watched_repo,
+    resolve_discovery_file,
     save_json,
 )
 from .github import GitHubClient
 from .orchestrator import Orchestrator, host_lock
 
 GLOBAL_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"
-GITHUB_REMOTE_RE = re.compile(
-    r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
-)
-
-
-def parse_github_remote_repo(url: str) -> Optional[str]:
-    """Extract GitHub owner/repo from an HTTPS or SSH remote URL."""
-    m = GITHUB_REMOTE_RE.search(url.strip())
-    return m.group(1) if m else None
 
 
 def infer_control_repo(repo_root: Path = PACKAGE_ROOT) -> Optional[str]:
@@ -77,6 +69,7 @@ def cmd_install_agents(_args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     repos_file = Path(getattr(args, "repos_file", DEFAULT_REPOS_FILE))
+    discovery_file = resolve_discovery_file(repos_file)
     report = {
         "version": __version__,
         "gh": shutil.which("gh"),
@@ -85,6 +78,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "gh_user": None,
         "installed_agents": [],
         "watched_repos_file": str(repos_file),
+        "discovery_file": str(discovery_file),
         "watched_repos_count": 0,
         "warnings": [],
         "ok": True,
@@ -134,6 +128,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "repo": r.repo,
             "local_path": str(r.local_path),
             "enabled": r.enabled,
+            "discovered": r.discovered,
             "exists": r.local_path.exists(),
             "has_config": (r.local_path / ".agent-ci.json").exists(),
             "allowed_actors": sorted(cfg.allowed_actors),

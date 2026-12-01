@@ -5,6 +5,8 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
@@ -32,6 +34,7 @@ REVIEW_ROUND_MARKER = "<!-- agy-review-round -->"
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "agent-ci"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "agent-ci"
 DEFAULT_REPOS_FILE = DEFAULT_CONFIG_DIR / "repos.json"
+DEFAULT_DISCOVERY_FILE = DEFAULT_CONFIG_DIR / "discovery.json"
 DEFAULT_STATE_FILE = DEFAULT_STATE_DIR / "state.json"
 DEFAULT_LOCK_FILE = DEFAULT_STATE_DIR / "worker.lock"
 DEFAULT_XCODE_LOCK_FILE = DEFAULT_STATE_DIR / "xcode.lock"
@@ -168,6 +171,7 @@ class WatchedRepo:
     dev_model_override: Optional[Union[str, List[str]]] = None
     review_model_override: Optional[Union[str, List[str]]] = None
     high_risk_paths_override: Optional[List[str]] = None
+    discovered: bool = False
 
     def load_repo_config(self) -> RepoConfig:
         cfg_file = self.local_path / ".agent-ci.json"
@@ -204,9 +208,159 @@ def save_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRepo]:
+STRICT_GITHUB_REMOTE_RE = re.compile(
+    r"^(?i:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def parse_github_remote_repo(url: str) -> Optional[str]:
+    """Strictly extract GitHub owner/repo from an HTTPS or SSH github.com remote URL."""
+    m = STRICT_GITHUB_REMOTE_RE.fullmatch(url.strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    if owner in {".", ".."} or repo in {".", "..", ".git"}:
+        return None
+    return f"{owner}/{repo}"
+
+
+def _get_git_origin_url(repo_dir: Path, timeout: int = 5) -> Optional[str]:
+    """Read local git origin remote URL without making any network calls."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    return url or None
+
+
+def resolve_discovery_file(
+    repos_file: Path = DEFAULT_REPOS_FILE,
+    discovery_file: Optional[Path] = None,
+) -> Path:
+    """Resolve the discovery.json path paired with a given repos_file."""
+    if discovery_file is not None:
+        return discovery_file
+    if repos_file == DEFAULT_REPOS_FILE:
+        return DEFAULT_DISCOVERY_FILE
+    return repos_file.parent / "discovery.json"
+
+
+def discover_watched_repos(discovery_file: Path = DEFAULT_DISCOVERY_FILE) -> List[WatchedRepo]:
+    """Scan configured watch_roots (depth 1) for personal github.com repositories."""
+    raw = load_json(discovery_file, None)
+    if not isinstance(raw, dict):
+        return []
+
+    raw_roots = raw.get("watch_roots")
+    raw_owners = raw.get("allowed_owners")
+    if not isinstance(raw_roots, list) or not isinstance(raw_owners, list):
+        return []
+
+    roots = [r.strip() for r in raw_roots if isinstance(r, str) and r.strip()]
+    allowed_owners = {o.strip().lower() for o in raw_owners if isinstance(o, str) and o.strip()}
+    if not roots or not allowed_owners:
+        return []
+
+    raw_excludes = raw.get("exclude_repos")
+    exclude_repos = (
+        {e.strip().lower() for e in raw_excludes if isinstance(e, str) and e.strip()}
+        if isinstance(raw_excludes, list)
+        else set()
+    )
+
+    raw_models = raw.get("default_models")
+    default_models = raw_models if isinstance(raw_models, dict) else {}
+    raw_dev_models = default_models.get("dev")
+    raw_review_models = default_models.get("review")
+
+    has_default_hr = "default_high_risk_paths" in raw and isinstance(raw["default_high_risk_paths"], list)
+    default_hr = list(raw["default_high_risk_paths"]) if has_default_hr else None
+
+    discovered: List[WatchedRepo] = []
+    seen_repos: Set[str] = set()
+    seen_paths: Set[Path] = set()
+
+    for root_str in roots:
+        root_path = Path(os.path.expanduser(root_str)).resolve()
+        if not root_path.exists() or not root_path.is_dir():
+            continue
+        try:
+            children = sorted(root_path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+                if not (child / ".git").exists():
+                    continue
+                resolved_child = child.resolve()
+            except OSError:
+                continue
+
+            if resolved_child in seen_paths:
+                continue
+
+            remote_url = _get_git_origin_url(resolved_child)
+            if not remote_url:
+                continue
+
+            repo_slug = parse_github_remote_repo(remote_url)
+            if not repo_slug:
+                continue
+
+            owner, _repo_name = repo_slug.split("/", 1)
+            if owner.lower() not in allowed_owners:
+                continue
+            if repo_slug.lower() in exclude_repos:
+                continue
+            if repo_slug.lower() in seen_repos:
+                continue
+
+            dev_override = list(raw_dev_models) if isinstance(raw_dev_models, list) else raw_dev_models
+            review_override = list(raw_review_models) if isinstance(raw_review_models, list) else raw_review_models
+            hr_override = list(default_hr) if default_hr is not None else None
+
+            discovered.append(
+                WatchedRepo(
+                    repo=repo_slug,
+                    local_path=resolved_child,
+                    enabled=True,
+                    allowed_actors_override={owner},
+                    dev_model_override=dev_override,
+                    review_model_override=review_override,
+                    high_risk_paths_override=hr_override,
+                    discovered=True,
+                )
+            )
+            seen_repos.add(repo_slug.lower())
+            seen_paths.add(resolved_child)
+
+    return discovered
+
+
+def load_watched_repos(
+    repos_file: Path = DEFAULT_REPOS_FILE,
+    discovery_file: Optional[Path] = None,
+) -> List[WatchedRepo]:
     raw = load_json(repos_file, [])
+    if not isinstance(raw, list):
+        raw = []
     entries: List[WatchedRepo] = []
+    seen_repos: Set[str] = set()
+    seen_paths: Set[Path] = set()
     for item in raw:
         if not isinstance(item, dict) or not item.get("repo") or not item.get("local_path"):
             continue
@@ -218,17 +372,31 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
             if isinstance(actors, (list, set, tuple))
             else None
         )
+        repo_slug = str(item["repo"])
+        local_path = Path(os.path.expanduser(str(item["local_path"]))).resolve()
         entries.append(
             WatchedRepo(
-                repo=str(item["repo"]),
-                local_path=Path(os.path.expanduser(str(item["local_path"]))).resolve(),
+                repo=repo_slug,
+                local_path=local_path,
                 enabled=bool(item.get("enabled", True)),
                 allowed_actors_override=allowed_override or None,
                 dev_model_override=models.get("dev"),
                 review_model_override=models.get("review"),
                 high_risk_paths_override=hr_override,
+                discovered=False,
             )
         )
+        seen_repos.add(repo_slug.lower())
+        seen_paths.add(local_path)
+
+    resolved_discovery = resolve_discovery_file(repos_file, discovery_file)
+    for discovered in discover_watched_repos(resolved_discovery):
+        if discovered.repo.lower() in seen_repos or discovered.local_path in seen_paths:
+            continue
+        entries.append(discovered)
+        seen_repos.add(discovered.repo.lower())
+        seen_paths.add(discovered.local_path)
+
     return entries
 
 

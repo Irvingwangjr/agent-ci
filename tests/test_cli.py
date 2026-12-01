@@ -263,6 +263,74 @@ class TestCli(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("--allowed-actors", err.getvalue())
 
+    def test_doctor_and_status_reflect_discovered_repos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_dir = tmp_path / "config"
+            cfg_dir.mkdir()
+            repos_file = cfg_dir / "repos.json"
+            discovery_file = cfg_dir / "discovery.json"
+
+            workspace = tmp_path / "workspace"
+            workspace.mkdir()
+
+            explicit_repo = workspace / "explicit-app"
+            explicit_repo.mkdir()
+            register_watched_repo("octocat/explicit-app", explicit_repo, ["octocat"], repos_file)
+
+            discovered_repo = workspace / "auto-app"
+            discovered_repo.mkdir()
+            subprocess.run(["git", "init", str(discovered_repo)], check=True, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "-C", str(discovered_repo), "remote", "add", "origin", "https://github.com/octocat/auto-app.git"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            discovery_file.write_text(
+                json.dumps({
+                    "watch_roots": [str(workspace)],
+                    "allowed_owners": ["octocat"],
+                    "default_high_risk_paths": [],
+                }),
+                encoding="utf-8",
+            )
+
+            fake_agents = tmp_path / "agents"
+            for name in ("ci-dev", "ci-reviewer"):
+                d = fake_agents / name
+                d.mkdir(parents=True)
+                (d / "agent.md").write_text("ok")
+
+            fake_gh = mock.Mock()
+            fake_gh.get_authenticated_user.return_value = "octocat"
+
+            doc_out = io.StringIO()
+            with mock.patch("agent_ci.cli.GLOBAL_AGENTS_DIR", fake_agents), \
+                 mock.patch("agent_ci.cli.resolve_agy_binary", return_value="/usr/local/bin/agy"), \
+                 mock.patch("agent_ci.cli.GitHubClient", return_value=fake_gh), \
+                 contextlib.redirect_stdout(doc_out):
+                code = main(["doctor", "--repos-file", str(repos_file)])
+
+            self.assertEqual(code, 0)
+            doc_report = json.loads(doc_out.getvalue())
+            self.assertEqual(doc_report["watched_repos_count"], 2)
+            self.assertEqual(doc_report["discovery_file"], str(discovery_file))
+            self.assertEqual(doc_report["warnings"], [])
+
+            st_out = io.StringIO()
+            with contextlib.redirect_stdout(st_out):
+                code = main(["status", "--repos-file", str(repos_file)])
+
+            self.assertEqual(code, 0)
+            st_report = json.loads(st_out.getvalue())
+            by_repo = {r["repo"]: r for r in st_report["watched_repos"]}
+            self.assertEqual(set(by_repo.keys()), {"octocat/explicit-app", "octocat/auto-app"})
+            self.assertFalse(by_repo["octocat/explicit-app"]["discovered"])
+            self.assertTrue(by_repo["octocat/auto-app"]["discovered"])
+            self.assertEqual(by_repo["octocat/auto-app"]["allowed_actors"], ["octocat"])
+
 
 if __name__ == "__main__":
     unittest.main()
