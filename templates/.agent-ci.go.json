@@ -1,9 +1,7 @@
 {
   "stack": "go",
   "default_branch": "main",
-  "allowed_actors": [
-    "Irvingwangjr"
-  ],
+  "allowed_actors": [],
   "local_checks": [
     "go vet ./...",
     "go test -race ./..."
@@ -14,8 +12,16 @@
   ],
   "high_risk_paths": [],
   "models": {
-    "dev": "gemini-4-neon-medium",
-    "review": "claude-sonnet-5-5-medium"
+    "dev": [
+      "gemini-4-neon-medium",
+      "gemini-4-carbon-high",
+      "claude-sonnet-5-5-medium"
+    ],
+    "review": [
+      "claude-sonnet-5-5-medium",
+      "gemini-4-neon-medium",
+      "claude-opus-5-5-high"
+    ]
   },
   "max_rounds": 3,
   "timeouts": {

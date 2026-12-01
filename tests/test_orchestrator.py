@@ -15,6 +15,7 @@ from agent_ci.config import (
     STATUS_CODE_REVIEW,
     STATUS_LOCAL_QA,
     STATUS_RISK_GATE,
+    RepoConfig,
     WatchedRepo,
 )
 from agent_ci.github import parse_diff_valid_lines
@@ -244,11 +245,14 @@ class FakeAgy:
         self.on_dev_call = on_dev_call
         self.dev_calls = 0
         self.review_calls = 0
+        self.dev_models_seen: List[Any] = []
+        self.review_models_seen: List[Any] = []
         self.dev_prompts: List[str] = []
 
     def run_dev(self, prompt, cwd, model, timeout_seconds=1200):
         idx = self.dev_calls
         self.dev_calls += 1
+        self.dev_models_seen.append(model)
         self.dev_prompts.append(prompt)
         if self.on_dev_call is not None:
             self.on_dev_call(idx)
@@ -258,6 +262,7 @@ class FakeAgy:
 
     def run_review(self, prompt, cwd, model, timeout_seconds=480):
         self.review_calls += 1
+        self.review_models_seen.append(model)
         return self.review_result
 
 
@@ -517,6 +522,79 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(wt.pulled, [])
             self.assertEqual(wt.reset_to, [])
             self.assertEqual(wt.head_sha, "old111")
+
+    def test_model_fallback_noted_in_review_summary_pr_body_and_commit_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":[],"high_risk_paths":[".github/workflows/*"],'
+                '"models":{"dev":["gemini-4-neon-high","gemini-4-carbon-high"],'
+                '"review":["claude-opus-5-5-high","claude-sonnet-5-5-high"]}}'
+            )
+            gh = FakeGitHub(issues=[{
+                "number": 11,
+                "title": "Model fallback test",
+                "body": "Test fallback observability",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "url": "https://github.com/Irvingwangjr/demo/issues/11",
+                "comments": [],
+            }])
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    model_used="gemini-4-carbon-high",
+                    attempted_models=["gemini-4-neon-high", "gemini-4-carbon-high"],
+                    fallback_from="gemini-4-neon-high",
+                    structured_output={
+                        "ready": True,
+                        "pr_title": "feat: fallback test (#11)",
+                        "pr_body": "Implemented with fallback.",
+                        "summary": "Done",
+                    },
+                ),
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    model_used="claude-sonnet-5-5-high",
+                    attempted_models=["claude-opus-5-5-high", "claude-sonnet-5-5-high"],
+                    fallback_from="claude-opus-5-5-high",
+                    structured_output={
+                        "verdict": "approve",
+                        "summary": "LGTM from fallback reviewer.",
+                        "blocking_issues": [],
+                        "nits": [],
+                    },
+                ),
+            )
+            wt = FakeWorktreeManager(repo_dir)
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json", chain_review=True)
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_models_seen, [["gemini-4-neon-high", "gemini-4-carbon-high"]])
+            self.assertEqual(agy.review_models_seen, [["claude-opus-5-5-high", "claude-sonnet-5-5-high"]])
+
+            # Dev PR body and local QA status note dev fallback
+            self.assertIn("`agy --agent ci-dev --model gemini-4-carbon-high` (fallback from `gemini-4-neon-high`)", gh.prs[0]["body"])
+            qa_statuses = [desc for _, ctx, st, desc in gh.statuses if ctx == STATUS_LOCAL_QA and st == "success"]
+            self.assertTrue(any("gemini-4-carbon-high" in d for d in qa_statuses))
+
+            # Review summary and code-review status note review fallback
+            self.assertEqual(len(gh.reviews), 1)
+            self.assertIn("`claude-sonnet-5-5-high` (fallback from `claude-opus-5-5-high`)", gh.reviews[0]["body"])
+            rev_statuses = [desc for _, ctx, st, desc in gh.statuses if ctx == STATUS_CODE_REVIEW and st == "success"]
+            self.assertEqual(len(rev_statuses), 1)
+            self.assertIn("claude-sonnet-5-5-high", rev_statuses[0])
+            self.assertIn("fallback from claude-opus-5-5-high", rev_statuses[0])
+
+            # Returned event records model_used and fallback_from
+            self.assertEqual(res["events"][0]["model_used"], "gemini-4-carbon-high")
+            self.assertEqual(res["events"][0]["fallback_from"], "gemini-4-neon-high")
+            chained = res["events"][0]["chained_review_events"]
+            reviewed_ev = [e for e in chained if e.get("action") == "reviewed"][0]
+            self.assertEqual(reviewed_ev["model_used"], "claude-sonnet-5-5-high")
+            self.assertEqual(reviewed_ev["fallback_from"], "claude-opus-5-5-high")
 
     def test_issue_create_pr_failure_escalates_and_clears_in_progress(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -902,6 +980,111 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(gh.merged_prs, [(15, "sha1515")])
             self.assertIn((15, LABEL_IN_PROGRESS), gh.issue_labels_removed)
             self.assertEqual(res["events"][0]["action"], "auto_merge")
+
+    def test_empty_allowed_actors_skips_all_issues_and_prs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text("{}")
+            issue = {
+                "number": 42,
+                "title": "Should be skipped when allowed_actors is empty",
+                "body": "Do something",
+                "author": {"login": "octocat"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "url": "https://github.com/octocat/demo/issues/42",
+                "comments": [],
+            }
+            pr = {
+                "number": 43,
+                "title": "PR should be skipped when allowed_actors is empty",
+                "body": "Closes #42",
+                "url": "https://github.com/octocat/demo/pull/43",
+                "headRefName": "agent/issue-42",
+                "headRefOid": "sha4343",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "octocat/demo"},
+                "author": {"login": "octocat"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha4343",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(issues=[issue], prs=[pr])
+            agy = FakeAgy()
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha4343"),
+                state_file=repo_dir / "state.json",
+            )
+            res = orch.run_once([WatchedRepo("octocat/demo", repo_dir)])
+
+            self.assertEqual(res["events"], [])
+            self.assertEqual(agy.dev_calls, 0)
+            self.assertEqual(agy.review_calls, 0)
+            self.assertEqual(gh.created_prs, [])
+            self.assertEqual(gh.merged_prs, [])
+            self.assertEqual(gh.statuses, [])
+
+    def test_process_pr_fails_closed_for_empty_or_unauthorized_actor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            pr = {
+                "number": 44,
+                "title": "External PR",
+                "body": "",
+                "url": "https://github.com/octocat/demo/pull/44",
+                "headRefName": "feat/x",
+                "headRefOid": "sha4444",
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "headRepository": {"nameWithOwner": "octocat/demo"},
+                "author": {"login": "stranger"},
+                "labels": {"nodes": [{"name": LABEL_AUTO_MERGE}]},
+                "files": {"nodes": [{"path": "app.py"}]},
+                "closingIssuesReferences": {"nodes": []},
+                "comments": {"nodes": []},
+                "reviews": {"nodes": []},
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha4444",
+                            "statusCheckRollup": {"contexts": {"nodes": []}},
+                        }
+                    }]
+                },
+                "reviewThreads": {"nodes": []},
+            }
+            gh = FakeGitHub(prs=[pr])
+            agy = FakeAgy()
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir, head_sha="sha4444"),
+                state_file=repo_dir / "state.json",
+            )
+            entry = WatchedRepo("octocat/demo", repo_dir)
+            self.assertEqual(orch._process_pr(entry, RepoConfig(), pr, {}), [])
+            self.assertEqual(
+                orch._process_pr(entry, RepoConfig(allowed_actors={"octocat"}), pr, {}),
+                [],
+            )
+            self.assertEqual(gh.statuses, [])
+            self.assertEqual(agy.dev_calls, 0)
+            self.assertEqual(agy.review_calls, 0)
 
     def test_review_error_does_not_rerun_on_subsequent_ticks(self):
         with tempfile.TemporaryDirectory() as tmp:

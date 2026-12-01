@@ -7,7 +7,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 LABEL_READY = "agent:ready"
 LABEL_AUTO_MERGE = "agent:auto-merge"
@@ -37,8 +37,49 @@ DEFAULT_LOCK_FILE = DEFAULT_STATE_DIR / "worker.lock"
 DEFAULT_XCODE_LOCK_FILE = DEFAULT_STATE_DIR / "xcode.lock"
 DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
 
-DEFAULT_DEV_MODEL = "gemini-4-neon-medium"
-DEFAULT_REVIEW_MODEL = "claude-sonnet-5-5-medium"
+DEFAULT_DEV_MODELS = [
+    "gemini-4-neon-medium",
+    "gemini-4-carbon-high",
+    "claude-sonnet-5-5-medium",
+]
+DEFAULT_REVIEW_MODELS = [
+    "claude-sonnet-5-5-medium",
+    "gemini-4-neon-medium",
+    "claude-opus-5-5-high",
+]
+DEFAULT_DEV_MODEL = DEFAULT_DEV_MODELS[0]
+DEFAULT_REVIEW_MODEL = DEFAULT_REVIEW_MODELS[0]
+
+
+def normalize_model_list(
+    value: Any,
+    default: Optional[Sequence[str]] = None,
+    field_name: str = "model",
+) -> List[str]:
+    """Normalize a model spec (single string or non-empty list of strings) into an ordered list."""
+    if value is None:
+        if default is None:
+            raise ValueError(f"{field_name} must be a non-empty string or list of model names")
+        return list(default)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{field_name} must be a non-empty string")
+        return [cleaned]
+    if isinstance(value, (list, tuple)):
+        result: List[str] = []
+        seen: Set[str] = set()
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"{field_name} entries must be non-empty strings")
+            cleaned = item.strip()
+            if cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        if not result:
+            raise ValueError(f"{field_name} list must not be empty")
+        return result
+    raise ValueError(f"{field_name} must be a non-empty string or list of model names")
 
 DEFAULT_HIGH_RISK_PATHS: List[str] = []
 
@@ -47,13 +88,13 @@ DEFAULT_HIGH_RISK_PATHS: List[str] = []
 class RepoConfig:
     stack: str = "generic"
     default_branch: str = "main"
-    allowed_actors: Set[str] = field(default_factory=lambda: {"Irvingwangjr"})
+    allowed_actors: Set[str] = field(default_factory=set)
     trusted_bots: Set[str] = field(default_factory=set)
     local_checks: List[str] = field(default_factory=list)
     required_ci_checks: List[str] = field(default_factory=lambda: [STATUS_CODE_REVIEW])
     high_risk_paths: List[str] = field(default_factory=lambda: list(DEFAULT_HIGH_RISK_PATHS))
-    dev_model: str = DEFAULT_DEV_MODEL
-    review_model: str = DEFAULT_REVIEW_MODEL
+    dev_models: List[str] = field(default_factory=lambda: list(DEFAULT_DEV_MODELS))
+    review_models: List[str] = field(default_factory=lambda: list(DEFAULT_REVIEW_MODELS))
     max_rounds: int = 3
     dev_timeout_seconds: int = 1200
     review_timeout_seconds: int = 480
@@ -62,20 +103,35 @@ class RepoConfig:
     cd_post_pull_verify: List[str] = field(default_factory=list)
     cd_post_pull_commands: List[str] = field(default_factory=list)
 
+    @property
+    def dev_model(self) -> str:
+        return self.dev_models[0]
+
+    @dev_model.setter
+    def dev_model(self, value: Union[str, Sequence[str]]) -> None:
+        self.dev_models = normalize_model_list(value, DEFAULT_DEV_MODELS, field_name="models.dev")
+
+    @property
+    def review_model(self) -> str:
+        return self.review_models[0]
+
+    @review_model.setter
+    def review_model(self, value: Union[str, Sequence[str]]) -> None:
+        self.review_models = normalize_model_list(value, DEFAULT_REVIEW_MODELS, field_name="models.review")
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RepoConfig":
         models = data.get("models") or {}
         timeouts = data.get("timeouts") or {}
         cd = data.get("cd") or {}
         actors = data.get("allowed_actors")
-        allowed_set = (
-            {a for a in actors if isinstance(a, str) and a.strip()}
-            if isinstance(actors, (list, set, tuple))
-            else set()
-        ) or {"Irvingwangjr"}
+        if isinstance(actors, (list, set, tuple)):
+            allowed_set = {a.strip() for a in actors if isinstance(a, str) and a.strip()}
+        else:
+            allowed_set = set()
         raw_bots = data.get("trusted_bots")
         trusted_bots = (
-            {b for b in raw_bots if isinstance(b, str) and b.strip()}
+            {b.strip() for b in raw_bots if isinstance(b, str) and b.strip()}
             if isinstance(raw_bots, (list, set, tuple))
             else set()
         )
@@ -89,8 +145,10 @@ class RepoConfig:
             high_risk_paths=list(
                 data["high_risk_paths"] if "high_risk_paths" in data else DEFAULT_HIGH_RISK_PATHS
             ),
-            dev_model=str(models.get("dev", DEFAULT_DEV_MODEL)),
-            review_model=str(models.get("review", DEFAULT_REVIEW_MODEL)),
+            dev_models=normalize_model_list(models.get("dev"), DEFAULT_DEV_MODELS, field_name="models.dev"),
+            review_models=normalize_model_list(
+                models.get("review"), DEFAULT_REVIEW_MODELS, field_name="models.review"
+            ),
             max_rounds=int(data.get("max_rounds", 3)),
             dev_timeout_seconds=int(timeouts.get("dev_seconds", 1200)),
             review_timeout_seconds=int(timeouts.get("review_seconds", 480)),
@@ -107,8 +165,8 @@ class WatchedRepo:
     local_path: Path
     enabled: bool = True
     allowed_actors_override: Optional[Set[str]] = None
-    dev_model_override: Optional[str] = None
-    review_model_override: Optional[str] = None
+    dev_model_override: Optional[Union[str, List[str]]] = None
+    review_model_override: Optional[Union[str, List[str]]] = None
     high_risk_paths_override: Optional[List[str]] = None
 
     def load_repo_config(self) -> RepoConfig:
@@ -117,10 +175,14 @@ class WatchedRepo:
         cfg = RepoConfig.from_dict(raw)
         if self.allowed_actors_override:
             cfg.allowed_actors = set(self.allowed_actors_override)
-        if self.dev_model_override:
-            cfg.dev_model = self.dev_model_override
-        if self.review_model_override:
-            cfg.review_model = self.review_model_override
+        if self.dev_model_override is not None:
+            cfg.dev_models = normalize_model_list(
+                self.dev_model_override, DEFAULT_DEV_MODELS, field_name="models.dev"
+            )
+        if self.review_model_override is not None:
+            cfg.review_models = normalize_model_list(
+                self.review_model_override, DEFAULT_REVIEW_MODELS, field_name="models.review"
+            )
         if self.high_risk_paths_override is not None:
             cfg.high_risk_paths = list(self.high_risk_paths_override)
         return cfg
@@ -151,12 +213,17 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
         models = item.get("models") or {}
         actors = item.get("allowed_actors")
         hr_override = list(item["high_risk_paths"]) if "high_risk_paths" in item else None
+        allowed_override = (
+            {a.strip() for a in actors if isinstance(a, str) and a.strip()}
+            if isinstance(actors, (list, set, tuple))
+            else None
+        )
         entries.append(
             WatchedRepo(
                 repo=str(item["repo"]),
                 local_path=Path(os.path.expanduser(str(item["local_path"]))).resolve(),
                 enabled=bool(item.get("enabled", True)),
-                allowed_actors_override=set(actors) if actors else None,
+                allowed_actors_override=allowed_override or None,
                 dev_model_override=models.get("dev"),
                 review_model_override=models.get("review"),
                 high_risk_paths_override=hr_override,

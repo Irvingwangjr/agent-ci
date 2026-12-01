@@ -224,6 +224,7 @@ def format_review_submission(
     max_rounds: int,
     model: str,
     diff_text: str,
+    fallback_from: str = "",
 ) -> Tuple[str, str, List[Dict[str, Any]]]:
     """Convert structured review JSON into (verdict, summary_body, valid_inline_comments)."""
     blocking = list(review_output.get("blocking_issues") or [])
@@ -254,12 +255,17 @@ def format_review_submission(
             unmappable_blocking.append(item)
 
     badge = "✅ APPROVE" if verdict == "approve" else "🔁 REQUEST CHANGES"
+    model_note = (
+        f"`{model}` (fallback from `{fallback_from}`)"
+        if fallback_from and fallback_from != model
+        else f"`{model}`"
+    )
     lines = [
         REVIEW_ROUND_MARKER,
         f"### AGY Automated Code Review · Round {round_num}/{max_rounds}: {badge}",
         "",
         f"- **Commit**: `{head_sha[:7]}`",
-        f"- **Reviewer Model**: `{model}` (`ci-reviewer`, read-only)",
+        f"- **Reviewer Model**: {model_note} (`ci-reviewer`, read-only)",
         f"- **Blocking Issues**: {len(blocking)} | **Nits**: {len(nits)}",
         "",
         str(review_output.get("summary") or ""),
@@ -379,6 +385,9 @@ class Orchestrator:
             cd_event = self.sync_local_main(entry, cfg)
             if cd_event:
                 summary["events"].append(cd_event)
+
+            if not cfg.allowed_actors:
+                continue
 
             try:
                 prs = self.gh.list_open_prs(entry.repo)
@@ -597,8 +606,8 @@ class Orchestrator:
         labels = {l["name"] for l in (pr.get("labels") or {}).get("nodes") or []}
         events: List[Dict[str, Any]] = []
 
-        # Security: strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
-        if pr_author not in cfg.allowed_actors:
+        # Security: fail closed when allowed_actors is empty, and strictly ignore untrusted PR authors, fork PRs, drafts, and unmanaged PRs
+        if not cfg.allowed_actors or pr_author not in cfg.allowed_actors:
             return events
         if head_repo and head_repo.lower() != repo.lower():
             return events
@@ -689,7 +698,6 @@ class Orchestrator:
                             f"Automated Review & Fix loops will still continue; switched `{LABEL_AUTO_MERGE}` → `{LABEL_READY}`.",
                         )
                 labels.discard(LABEL_AUTO_MERGE)
-                labels.add(LABEL_READY)
                 labels.add(LABEL_READY)
 
         # Even if high-risk (needs-human), we STILL want to run read-only Auto Code Review once
@@ -838,7 +846,7 @@ class Orchestrator:
                     res = self.agy.run_dev(
                         prompt=prompt,
                         cwd=wt,
-                        model=cfg.dev_model,
+                        model=cfg.dev_models,
                         timeout_seconds=cfg.dev_timeout_seconds,
                     )
                     if not res.ok or not res.structured_output.get("ready"):
@@ -931,6 +939,7 @@ class Orchestrator:
                 "head_sha": head_sha,
                 "round": round_num,
                 "model": cfg.review_model,
+                "models": list(cfg.review_models),
             }
 
         self.gh.set_commit_status(
@@ -947,7 +956,7 @@ class Orchestrator:
             result = self.agy.run_review(
                 prompt=prompt,
                 cwd=wt,
-                model=cfg.review_model,
+                model=cfg.review_models,
                 timeout_seconds=cfg.review_timeout_seconds,
             )
             if self.worktrees.has_uncommitted_changes(wt):
@@ -962,7 +971,8 @@ class Orchestrator:
                     f"⚠️ Reviewer modified files inside read-only worktree on `{head_sha[:7]}`. "
                     f"Changes were discarded; added `{LABEL_NEEDS_HUMAN}`.",
                 )
-                state.setdefault("reviewed_sha", {})[pr_key] = head_sha
+                with self._state_lock:
+                    state.setdefault("reviewed_sha", {})[pr_key] = head_sha
                 return {"repo": repo, "pr": pr_num, "action": "review_readonly_violation"}
 
         if not result.ok:
@@ -976,16 +986,28 @@ class Orchestrator:
                 f"⚠️ **AGY Code Review failed** on `{head_sha[:7]}`: `{result.error}`\n"
                 f"Added `{LABEL_NEEDS_HUMAN}`.",
             )
-            state.setdefault("reviewed_sha", {})[pr_key] = head_sha
+            with self._state_lock:
+                state.setdefault("reviewed_sha", {})[pr_key] = head_sha
             return {"repo": repo, "pr": pr_num, "action": "review_error", "error": result.error}
+
+        model_used = result.model_used or cfg.review_model
+        fallback_from = result.fallback_from or (
+            cfg.review_model if model_used != cfg.review_model else ""
+        )
+        fallback_suffix = (
+            f", fallback from {fallback_from}"
+            if fallback_from and fallback_from != model_used
+            else ""
+        )
 
         verdict, review_body, inline_comments = format_review_submission(
             result.structured_output,
             head_sha=head_sha,
             round_num=round_num,
             max_rounds=cfg.max_rounds,
-            model=cfg.review_model,
+            model=model_used,
             diff_text=diff_text,
+            fallback_from=fallback_from,
         )
 
         self.gh.create_pr_review(repo, pr_num, head_sha, review_body, inline_comments)
@@ -993,15 +1015,23 @@ class Orchestrator:
             state.setdefault("reviewed_sha", {})[pr_key] = head_sha
 
         if verdict == "approve":
+            status_desc = (
+                f"Approved by AGY Reviewer ({model_used}{fallback_suffix}, "
+                f"round {round_num}/{cfg.max_rounds})"
+            )
             self.gh.set_commit_status(
                 repo, head_sha, STATUS_CODE_REVIEW, "success",
-                f"Approved by AGY Reviewer ({cfg.review_model}, round {round_num}/{cfg.max_rounds})",
+                status_desc[:140],
             )
         else:
             blocking_count = len(result.structured_output.get("blocking_issues") or [])
+            status_desc = (
+                f"Changes requested ({blocking_count} blocking, {model_used}{fallback_suffix}, "
+                f"round {round_num}/{cfg.max_rounds})"
+            )
             self.gh.set_commit_status(
                 repo, head_sha, STATUS_CODE_REVIEW, "failure",
-                f"Changes requested ({blocking_count} blocking, round {round_num}/{cfg.max_rounds})",
+                status_desc[:140],
             )
             if round_num >= cfg.max_rounds:
                 self.gh.add_pr_label(repo, pr_num, LABEL_NEEDS_HUMAN)
@@ -1011,7 +1041,7 @@ class Orchestrator:
                     f"Added `{LABEL_NEEDS_HUMAN}`.",
                 )
 
-        return {
+        rev_event: Dict[str, Any] = {
             "repo": repo,
             "pr": pr_num,
             "action": "reviewed",
@@ -1019,7 +1049,11 @@ class Orchestrator:
             "round": round_num,
             "inline_comments": len(inline_comments),
             "head_sha": head_sha,
+            "model_used": model_used,
         }
+        if fallback_from and fallback_from != model_used:
+            rev_event["fallback_from"] = fallback_from
+        return rev_event
 
     def _maybe_run_fix_round(
         self,
@@ -1089,7 +1123,7 @@ class Orchestrator:
                 res = self.agy.run_dev(
                     prompt=prompt,
                     cwd=wt,
-                    model=cfg.dev_model,
+                    model=cfg.dev_models,
                     timeout_seconds=cfg.dev_timeout_seconds,
                 )
                 if not res.ok or not res.structured_output.get("ready"):
@@ -1128,14 +1162,26 @@ class Orchestrator:
                 save_json(self.state_file, state)
             return {"repo": repo, "pr": pr_num, "action": "fix_transient_network_retry", "error": str(exc)}
 
+        dev_model_used = res.model_used or cfg.dev_model
+        dev_fallback_from = res.fallback_from or (
+            cfg.dev_model if dev_model_used != cfg.dev_model else ""
+        )
+        qa_desc = f"Local checks passed on fix round {next_round}"
+        if dev_fallback_from and dev_fallback_from != dev_model_used:
+            qa_desc = f"{qa_desc} (dev fallback: {dev_model_used})"
         self.gh.set_commit_status(
             repo, after_sha, STATUS_LOCAL_QA, "success",
-            f"Local checks passed on fix round {next_round}",
+            qa_desc[:140],
         )
         summary_text = res.structured_output.get("summary") or "Addressed review/CI feedback."
+        model_note = (
+            f" (`{dev_model_used}`, fallback from `{dev_fallback_from}`)"
+            if dev_fallback_from and dev_fallback_from != dev_model_used
+            else ""
+        )
         self.gh.comment_pr(
             repo, pr_num,
-            f"🔧 **AGY Dev Fix Round {next_round}/{cfg.max_rounds}** pushed `{after_sha[:7]}`\n\n{summary_text}",
+            f"🔧 **AGY Dev Fix Round {next_round}/{cfg.max_rounds}**{model_note} pushed `{after_sha[:7]}`\n\n{summary_text}",
         )
         raw_addressed = res.structured_output.get("addressed_threads")
         addressed_ids = (
@@ -1150,13 +1196,17 @@ class Orchestrator:
                     f"Fixed in commit `{after_sha[:7]}` (round {next_round}).",
                 )
 
-        return {
+        fix_event: Dict[str, Any] = {
             "repo": repo,
             "pr": pr_num,
             "action": "fixed",
             "round": next_round,
             "new_sha": after_sha,
+            "model_used": dev_model_used,
         }
+        if dev_fallback_from and dev_fallback_from != dev_model_used:
+            fix_event["fallback_from"] = dev_fallback_from
+        return fix_event
 
     def _maybe_process_issue(
         self,
@@ -1182,8 +1232,9 @@ class Orchestrator:
             return None
 
         issue_key = f"{repo}#{issue_num}"
-        dispatched = state.setdefault("dispatched_issues", {})
-        prev = dispatched.get(issue_key)
+        with self._state_lock:
+            dispatched = state.setdefault("dispatched_issues", {})
+            prev = dispatched.get(issue_key)
         if prev and (time.time() - prev.get("ts", 0)) < 300:
             return None
 
@@ -1198,6 +1249,7 @@ class Orchestrator:
                 "branch": branch_name,
                 "auto_merge": is_auto_merge,
                 "model": cfg.dev_model,
+                "models": list(cfg.dev_models),
             }
 
         # Claim issue immediately
@@ -1220,7 +1272,7 @@ class Orchestrator:
                 res = self.agy.run_dev(
                     prompt=prompt,
                     cwd=wt,
-                    model=cfg.dev_model,
+                    model=cfg.dev_models,
                     timeout_seconds=cfg.dev_timeout_seconds,
                 )
                 first_output = dict(res.structured_output or {})
@@ -1242,9 +1294,8 @@ class Orchestrator:
                     return {"repo": repo, "issue": issue_num, "action": "issue_needs_human", "reason": reason}
 
                 final_output = first_output
-                checks_ok, checks_log = run_local_checks(
-                    cfg.local_checks, wt, timeout_seconds=cfg.local_check_timeout_seconds
-                )
+                final_res = res
+                checks_ok, checks_log = self._run_stack_checks(cfg, wt)
                 if not checks_ok:
                     # 1 in-worktree self-heal attempt before escalating
                     heal_prompt = (
@@ -1255,7 +1306,7 @@ class Orchestrator:
                     heal_res = self.agy.run_dev(
                         prompt=heal_prompt,
                         cwd=wt,
-                        model=cfg.dev_model,
+                        model=cfg.dev_models,
                         timeout_seconds=cfg.dev_timeout_seconds,
                     )
                     heal_output = dict(heal_res.structured_output or {})
@@ -1277,9 +1328,8 @@ class Orchestrator:
                         return {"repo": repo, "issue": issue_num, "action": "issue_needs_human", "reason": reason}
 
                     final_output = heal_output
-                    checks_ok, checks_log = run_local_checks(
-                        cfg.local_checks, wt, timeout_seconds=cfg.local_check_timeout_seconds
-                    )
+                    final_res = heal_res
+                    checks_ok, checks_log = self._run_stack_checks(cfg, wt)
                     if not checks_ok:
                         self.gh.add_issue_label(repo, issue_num, LABEL_NEEDS_HUMAN)
                         self.gh.remove_issue_label(repo, issue_num, LABEL_IN_PROGRESS)
@@ -1306,6 +1356,16 @@ class Orchestrator:
                 high_risk_hits = match_high_risk_files(changed_files, cfg.high_risk_paths)
                 self.worktrees.push_branch(wt, branch_name, force_with_lease=True)
 
+            dev_model_used = final_res.model_used or cfg.dev_model
+            dev_fallback_from = final_res.fallback_from or (
+                cfg.dev_model if dev_model_used != cfg.dev_model else ""
+            )
+            dev_model_note = (
+                f"`agy --agent ci-dev --model {dev_model_used}` (fallback from `{dev_fallback_from}`)"
+                if dev_fallback_from and dev_fallback_from != dev_model_used
+                else f"`agy --agent ci-dev --model {dev_model_used}`"
+            )
+
             pr_title = str(
                 final_output.get("pr_title")
                 or first_output.get("pr_title")
@@ -1324,7 +1384,7 @@ class Orchestrator:
                 f"Closes #{issue_num}\n\n"
                 f"{pr_body_core}\n\n"
                 f"---\n"
-                f"- **Dev Agent**: `agy --agent ci-dev --model {cfg.dev_model}`\n"
+                f"- **Dev Agent**: {dev_model_note}\n"
                 f"- **Local Checks**: PASS (`{len(cfg.local_checks)}` command(s))\n"
                 f"- **High-Risk Paths Touched**: `{len(high_risk_hits)}`\n"
             )
@@ -1336,9 +1396,12 @@ class Orchestrator:
                 body=pr_body,
                 labels=pr_labels,
             )
+            qa_desc = f"Local checks passed ({len(cfg.local_checks)} command(s))"
+            if dev_fallback_from and dev_fallback_from != dev_model_used:
+                qa_desc = f"{qa_desc} (dev fallback: {dev_model_used})"
             self.gh.set_commit_status(
                 repo, head_sha, STATUS_LOCAL_QA, "success",
-                f"Local checks passed ({len(cfg.local_checks)} command(s))",
+                qa_desc[:140],
             )
             self.gh.comment_issue(
                 repo,
@@ -1374,8 +1437,11 @@ class Orchestrator:
             "branch": branch_name,
             "head_sha": head_sha,
             "high_risk_files": high_risk_hits,
+            "model_used": dev_model_used,
             "action": "opened_pr",
         }
+        if dev_fallback_from and dev_fallback_from != dev_model_used:
+            event["fallback_from"] = dev_fallback_from
 
         # Immediately chain Risk Gate + Auto Review on the freshly opened PR if enabled
         if self.chain_review and pr_num:
