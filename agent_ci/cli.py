@@ -158,7 +158,11 @@ def cmd_run_once(args: argparse.Namespace) -> int:
         if not acquired:
             print(json.dumps({"skipped": True, "reason": "Another agent-ci worker holds the host lock"}))
             return 0
-        orch = Orchestrator(dry_run=args.dry_run, chain_review=not args.no_chain_review)
+        orch = Orchestrator(
+            dry_run=args.dry_run,
+            chain_review=not args.no_chain_review,
+            max_workers=args.workers,
+        )
         res = orch.run_once(repos, repo_filter=args.repo)
         print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
@@ -166,14 +170,18 @@ def cmd_run_once(args: argparse.Namespace) -> int:
 
 def cmd_poll(args: argparse.Namespace) -> int:
     interval = max(15, int(args.interval))
-    print(f"[agent-ci] Starting foreground poll loop every {interval}s...", flush=True)
+    print(f"[agent-ci] Starting foreground poll loop every {interval}s (workers={args.workers})...", flush=True)
     try:
         while True:
             try:
                 repos = load_watched_repos(Path(args.repos_file))
                 with host_lock(DEFAULT_LOCK_FILE) as acquired:
                     if acquired:
-                        orch = Orchestrator(dry_run=args.dry_run, chain_review=not args.no_chain_review)
+                        orch = Orchestrator(
+                            dry_run=args.dry_run,
+                            chain_review=not args.no_chain_review,
+                            max_workers=args.workers,
+                        )
                         res = orch.run_once(repos, repo_filter=args.repo)
                         if res["events"]:
                             print(json.dumps(res, ensure_ascii=False), flush=True)
@@ -325,12 +333,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_once = sub.add_parser("run-once", help="Run a single poll & execution tick")
     p_once.add_argument("--repo", help="Only process a single owner/repo")
     p_once.add_argument("--repos-file", default=str(DEFAULT_REPOS_FILE))
+    p_once.add_argument("--workers", type=int, default=3, help="Max concurrent PR/Issue workers (default: 3)")
     p_once.add_argument("--dry-run", action="store_true", help="Report planned actions without executing")
     p_once.add_argument("--no-chain-review", action="store_true", help="Do not immediately review freshly opened PRs")
     p_once.set_defaults(func=cmd_run_once)
 
     p_poll = sub.add_parser("poll", help="Run continuous polling loop in foreground")
     p_poll.add_argument("--interval", type=int, default=60, help="Seconds between ticks (default: 60)")
+    p_poll.add_argument("--workers", type=int, default=3, help="Max concurrent PR/Issue workers (default: 3)")
     p_poll.add_argument("--repo", help="Only process a single owner/repo")
     p_poll.add_argument("--repos-file", default=str(DEFAULT_REPOS_FILE))
     p_poll.add_argument("--dry-run", action="store_true")

@@ -112,7 +112,7 @@ class TestGitHubClient(unittest.TestCase):
         self.assertIn("repos/Irvingwangjr/agent-ci/pulls/5/files?per_page=100&page=2", mocked_run.call_args_list[1].args[0])
         self.assertEqual(len(files), 102)
         self.assertIn(".agent-ci.json", files)
-        self.assertEqual(match_high_risk_files(files, DEFAULT_HIGH_RISK_PATHS), [".agent-ci.json"])
+        self.assertEqual(match_high_risk_files(files, [".agent-ci.json"]), [".agent-ci.json"])
 
     def test_list_pr_files_includes_previous_filename_on_rename(self):
         gh = GitHubClient()
@@ -130,7 +130,7 @@ class TestGitHubClient(unittest.TestCase):
 
         self.assertEqual(files, [".github/workflows/ci.yml", "docs/ci.yml"])
         self.assertEqual(
-            match_high_risk_files(files, DEFAULT_HIGH_RISK_PATHS),
+            match_high_risk_files(files, [".github/workflows/*"]),
             [".github/workflows/ci.yml"],
         )
 

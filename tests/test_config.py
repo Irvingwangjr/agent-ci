@@ -123,13 +123,8 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.review_model, "r-1")
 
     def test_repo_and_template_configs_have_expected_fallback_chains(self):
-        expected_dev = ["gemini-4-neon-high", "gemini-4-carbon-high", "claude-sonnet-5-5-high"]
-        expected_review = [
-            "claude-opus-5-5-high",
-            "claude-sonnet-5-5-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-neon-high",
-        ]
+        expected_dev = list(DEFAULT_DEV_MODELS)
+        expected_review = list(DEFAULT_REVIEW_MODELS)
         config_files = [PACKAGE_ROOT / ".agent-ci.json"] + sorted(TEMPLATES_DIR.glob(".agent-ci.*.json"))
         self.assertGreaterEqual(len(config_files), 5)
         for cfg_path in config_files:
@@ -154,6 +149,9 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded[0].repo, "Irvingwangjr/demo")
             self.assertEqual(loaded[0].local_path, repo_dir.resolve())
 
+    def test_default_high_risk_paths_is_empty_for_full_autonomy(self):
+        self.assertEqual(DEFAULT_HIGH_RISK_PATHS, [])
+
     def test_repo_config_default_allowed_actors_is_empty(self):
         self.assertEqual(RepoConfig().allowed_actors, set())
         self.assertEqual(RepoConfig.from_dict({}).allowed_actors, set())
@@ -174,7 +172,7 @@ class TestConfig(unittest.TestCase):
             watched_override = WatchedRepo("owner/demo", repo_dir, allowed_actors_override={"alice"})
             self.assertEqual(watched_override.load_repo_config().allowed_actors, {"alice"})
 
-    def test_default_high_risk_paths_protect_self_config_and_agent_rules(self):
+    def test_explicit_high_risk_paths_protect_self_config_and_agent_rules(self):
         hits = match_high_risk_files(
             [
                 ".agent-ci.json",
@@ -183,29 +181,17 @@ class TestConfig(unittest.TestCase):
                 "CLAUDE.md",
                 "src/app.py",
             ],
-            DEFAULT_HIGH_RISK_PATHS,
+            [".agent-ci.json", "agents/*", "AGENTS.md", "CLAUDE.md"],
         )
         self.assertEqual(
             hits,
             [".agent-ci.json", "agents/ci-dev.md", "AGENTS.md", "CLAUDE.md"],
         )
 
-    def test_repo_agent_ci_json_protects_core_gate_files(self):
+    def test_repo_agent_ci_json_allows_full_autonomy(self):
         repo_cfg_path = Path(__file__).resolve().parent.parent / ".agent-ci.json"
         cfg = RepoConfig.from_dict(load_json(repo_cfg_path, {}))
-        protected_samples = [
-            ".agent-ci.json",
-            "agents/ci-reviewer.md",
-            "AGENTS.md",
-            "agent_ci/orchestrator.py",
-            "agent_ci/config.py",
-            "agent_ci/worktree.py",
-            "agent_ci/agy_runner.py",
-            "scripts/install.sh",
-            "scripts/custom.sh",
-        ]
-        hits = match_high_risk_files(protected_samples + ["README.md"], cfg.high_risk_paths)
-        self.assertEqual(hits, protected_samples)
+        self.assertEqual(cfg.high_risk_paths, [])
 
 
 if __name__ == "__main__":

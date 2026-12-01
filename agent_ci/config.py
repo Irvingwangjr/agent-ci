@@ -34,18 +34,18 @@ DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "agent-ci"
 DEFAULT_REPOS_FILE = DEFAULT_CONFIG_DIR / "repos.json"
 DEFAULT_STATE_FILE = DEFAULT_STATE_DIR / "state.json"
 DEFAULT_LOCK_FILE = DEFAULT_STATE_DIR / "worker.lock"
+DEFAULT_XCODE_LOCK_FILE = DEFAULT_STATE_DIR / "xcode.lock"
 DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
 
 DEFAULT_DEV_MODELS = [
-    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
     "gemini-4-carbon-high",
-    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
 ]
 DEFAULT_REVIEW_MODELS = [
+    "claude-sonnet-5-5-medium",
+    "gemini-4-neon-medium",
     "claude-opus-5-5-high",
-    "claude-sonnet-5-5-high",
-    "gemini-4-neon-xhigh",
-    "gemini-4-neon-high",
 ]
 DEFAULT_DEV_MODEL = DEFAULT_DEV_MODELS[0]
 DEFAULT_REVIEW_MODEL = DEFAULT_REVIEW_MODELS[0]
@@ -81,22 +81,7 @@ def normalize_model_list(
         return result
     raise ValueError(f"{field_name} must be a non-empty string or list of model names")
 
-DEFAULT_HIGH_RISK_PATHS = [
-    ".github/workflows/*",
-    ".agent-ci.json",
-    "agents/*",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "*Paywall*.swift",
-    "*StoreManager*.swift",
-    "*AppConfig*.swift",
-    "*Models*.swift",
-    "project.yml",
-    "*.entitlements",
-    "*Info.plist",
-    "*PrivacyInfo.xcprivacy",
-    "fastlane/*",
-]
+DEFAULT_HIGH_RISK_PATHS: List[str] = []
 
 
 @dataclass
@@ -182,6 +167,7 @@ class WatchedRepo:
     allowed_actors_override: Optional[Set[str]] = None
     dev_model_override: Optional[Union[str, List[str]]] = None
     review_model_override: Optional[Union[str, List[str]]] = None
+    high_risk_paths_override: Optional[List[str]] = None
 
     def load_repo_config(self) -> RepoConfig:
         cfg_file = self.local_path / ".agent-ci.json"
@@ -197,6 +183,8 @@ class WatchedRepo:
             cfg.review_models = normalize_model_list(
                 self.review_model_override, DEFAULT_REVIEW_MODELS, field_name="models.review"
             )
+        if self.high_risk_paths_override is not None:
+            cfg.high_risk_paths = list(self.high_risk_paths_override)
         return cfg
 
 
@@ -224,6 +212,7 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
             continue
         models = item.get("models") or {}
         actors = item.get("allowed_actors")
+        hr_override = list(item["high_risk_paths"]) if "high_risk_paths" in item else None
         allowed_override = (
             {a.strip() for a in actors if isinstance(a, str) and a.strip()}
             if isinstance(actors, (list, set, tuple))
@@ -237,6 +226,7 @@ def load_watched_repos(repos_file: Path = DEFAULT_REPOS_FILE) -> List[WatchedRep
                 allowed_actors_override=allowed_override or None,
                 dev_model_override=models.get("dev"),
                 review_model_override=models.get("review"),
+                high_risk_paths_override=hr_override,
             )
         )
     return entries

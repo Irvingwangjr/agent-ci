@@ -9,29 +9,17 @@
     "ci-tests",
     "agy/code-review"
   ],
-  "high_risk_paths": [
-    ".github/workflows/*",
-    ".agent-ci.json",
-    "agents/*",
-    "AGENTS.md",
-    "scripts/*",
-    "agent_ci/github.py",
-    "agent_ci/orchestrator.py",
-    "agent_ci/config.py",
-    "agent_ci/worktree.py",
-    "agent_ci/agy_runner.py"
-  ],
+  "high_risk_paths": [],
   "models": {
     "dev": [
-      "gemini-4-neon-high",
+      "gemini-4-neon-medium",
       "gemini-4-carbon-high",
-      "claude-sonnet-5-5-high"
+      "claude-sonnet-5-5-medium"
     ],
     "review": [
-      "claude-opus-5-5-high",
-      "claude-sonnet-5-5-high",
-      "gemini-4-neon-xhigh",
-      "gemini-4-neon-high"
+      "claude-sonnet-5-5-medium",
+      "gemini-4-neon-medium",
+      "claude-opus-5-5-high"
     ]
   },
   "max_rounds": 3,
