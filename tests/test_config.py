@@ -1,18 +1,23 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 from agent_ci import PACKAGE_ROOT, TEMPLATES_DIR
 from agent_ci.config import (
     DEFAULT_DEV_MODELS,
+    DEFAULT_DISCOVERY_FILE,
     DEFAULT_HIGH_RISK_PATHS,
     DEFAULT_REVIEW_MODELS,
     RepoConfig,
     WatchedRepo,
+    discover_watched_repos,
     load_json,
     load_watched_repos,
     match_high_risk_files,
+    parse_github_remote_repo,
     register_watched_repo,
 )
 
@@ -192,6 +197,202 @@ class TestConfig(unittest.TestCase):
         repo_cfg_path = Path(__file__).resolve().parent.parent / ".agent-ci.json"
         cfg = RepoConfig.from_dict(load_json(repo_cfg_path, {}))
         self.assertEqual(cfg.high_risk_paths, [])
+
+    @staticmethod
+    def _init_git_repo(repo_dir: Path, remote_url: Optional[str] = None) -> None:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True, text=True)
+        if remote_url is not None:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "origin", remote_url],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_strict_parse_github_remote_repo(self):
+        self.assertEqual(parse_github_remote_repo("https://github.com/owner1/my-repo.git"), "owner1/my-repo")
+        self.assertEqual(parse_github_remote_repo("https://github.com/owner1/my.repo.git"), "owner1/my.repo")
+        self.assertEqual(parse_github_remote_repo("https://github.com/owner1/my-repo"), "owner1/my-repo")
+        self.assertEqual(parse_github_remote_repo("git@github.com:owner1/my-repo.git"), "owner1/my-repo")
+        self.assertEqual(parse_github_remote_repo("ssh://git@github.com/owner1/my-repo.git"), "owner1/my-repo")
+        for bad_url in (
+            "git@code.byted.org:org/corp-repo.git",
+            "https://code.byted.org/github.com/owner1/repo.git",
+            "https://gitlab.com/owner1/repo.git",
+            "https://github.enterprise.com/owner1/repo.git",
+            "https://evil-github.com/owner1/repo.git",
+            "http://github.com/owner1/repo.git",
+            "https://github.com/owner1/repo/extra",
+            "https://github.com/owner1/.git",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.assertIsNone(parse_github_remote_repo(bad_url))
+
+    def test_discover_missing_or_empty_config_is_noop(self):
+        self.assertEqual(DEFAULT_DISCOVERY_FILE.name, "discovery.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            missing = tmp_path / "discovery.json"
+            self.assertEqual(discover_watched_repos(missing), [])
+
+            empty_owners = tmp_path / "empty_owners.json"
+            empty_owners.write_text(json.dumps({"watch_roots": [str(tmp_path)], "allowed_owners": []}), encoding="utf-8")
+            self.assertEqual(discover_watched_repos(empty_owners), [])
+
+            empty_roots = tmp_path / "empty_roots.json"
+            empty_roots.write_text(json.dumps({"watch_roots": [], "allowed_owners": ["owner1"]}), encoding="utf-8")
+            self.assertEqual(discover_watched_repos(empty_roots), [])
+
+    def test_discover_https_and_ssh_and_rejects_untrusted_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            workspace = tmp_path / "workspace"
+            workspace.mkdir()
+
+            # Valid repos (HTTPS, SCP SSH, ssh://)
+            https_repo = workspace / "app-https"
+            self._init_git_repo(https_repo, "https://github.com/Owner1/app-https.git")
+
+            ssh_repo = workspace / "app-ssh"
+            self._init_git_repo(ssh_repo, "git@github.com:owner1/app-ssh.git")
+
+            ssh_proto_repo = workspace / "app-ssh-proto"
+            self._init_git_repo(ssh_proto_repo, "ssh://git@github.com/owner1/app-ssh-proto.git")
+
+            # Must be rejected: corporate remote
+            corp_repo = workspace / "corp-repo"
+            self._init_git_repo(corp_repo, "git@code.byted.org:org/corp-repo.git")
+
+            # Must be rejected: non-allowed GitHub owner
+            stranger_repo = workspace / "stranger-repo"
+            self._init_git_repo(stranger_repo, "https://github.com/stranger/repo.git")
+
+            # Must be rejected: non-git directory
+            (workspace / "plain-dir").mkdir()
+
+            # Must be rejected: hidden directory with valid git remote
+            hidden_repo = workspace / ".hidden-repo"
+            self._init_git_repo(hidden_repo, "https://github.com/owner1/hidden-repo.git")
+
+            # Must be rejected: git repo without origin remote
+            no_origin_repo = workspace / "no-origin"
+            self._init_git_repo(no_origin_repo, None)
+
+            # Must be rejected: depth 2 nested repo
+            nested_repo = workspace / "plain-dir" / "nested-repo"
+            self._init_git_repo(nested_repo, "https://github.com/owner1/nested-repo.git")
+
+            # Must be skipped via exclude_repos
+            excluded_repo = workspace / "archived-repo"
+            self._init_git_repo(excluded_repo, "https://github.com/owner1/archived-repo.git")
+
+            discovery_file = tmp_path / "discovery.json"
+            discovery_file.write_text(
+                json.dumps({
+                    "watch_roots": [str(workspace), str(tmp_path / "nonexistent-root")],
+                    "allowed_owners": ["owner1"],
+                    "default_models": {
+                        "dev": ["m-dev-1", "m-dev-2"],
+                        "review": ["m-rev-1"],
+                    },
+                    "default_high_risk_paths": [],
+                    "exclude_repos": ["OWNER1/Archived-Repo"],
+                }),
+                encoding="utf-8",
+            )
+
+            discovered = discover_watched_repos(discovery_file)
+            by_repo = {entry.repo: entry for entry in discovered}
+            self.assertEqual(
+                set(by_repo.keys()),
+                {"Owner1/app-https", "owner1/app-ssh", "owner1/app-ssh-proto"},
+            )
+
+            https_entry = by_repo["Owner1/app-https"]
+            self.assertTrue(https_entry.discovered)
+            self.assertTrue(https_entry.enabled)
+            self.assertEqual(https_entry.local_path, https_repo.resolve())
+            self.assertEqual(https_entry.allowed_actors_override, {"Owner1"})
+            self.assertEqual(https_entry.dev_model_override, ["m-dev-1", "m-dev-2"])
+            self.assertEqual(https_entry.review_model_override, ["m-rev-1"])
+            self.assertEqual(https_entry.high_risk_paths_override, [])
+
+            cfg = https_entry.load_repo_config()
+            self.assertEqual(cfg.allowed_actors, {"Owner1"})
+            self.assertEqual(cfg.dev_models, ["m-dev-1", "m-dev-2"])
+            self.assertEqual(cfg.review_models, ["m-rev-1"])
+            self.assertEqual(cfg.high_risk_paths, [])
+
+    def test_load_watched_repos_explicit_precedence_and_muting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            workspace = tmp_path / "workspace"
+            workspace.mkdir()
+
+            muted_dir = workspace / "muted-app"
+            self._init_git_repo(muted_dir, "https://github.com/owner1/muted-app.git")
+
+            custom_dir = workspace / "custom-app"
+            self._init_git_repo(custom_dir, "https://github.com/owner1/custom-app.git")
+
+            fresh_dir = workspace / "fresh-app"
+            self._init_git_repo(fresh_dir, "git@github.com:owner1/fresh-app.git")
+
+            repos_file = tmp_path / "repos.json"
+            repos_file.write_text(
+                json.dumps([
+                    {
+                        "repo": "OWNER1/muted-app",
+                        "local_path": str(muted_dir),
+                        "enabled": False,
+                    },
+                    {
+                        "repo": "owner1/custom-alias",
+                        "local_path": str(custom_dir),
+                        "enabled": True,
+                        "allowed_actors": ["custom-actor"],
+                        "models": {"dev": "explicit-dev"},
+                    },
+                ]),
+                encoding="utf-8",
+            )
+
+            discovery_file = tmp_path / "discovery.json"
+            discovery_file.write_text(
+                json.dumps({
+                    "watch_roots": [str(workspace)],
+                    "allowed_owners": ["owner1"],
+                    "default_models": {"dev": ["disc-dev"], "review": ["disc-rev"]},
+                    "default_high_risk_paths": [],
+                }),
+                encoding="utf-8",
+            )
+
+            loaded = load_watched_repos(repos_file)
+            by_path = {entry.local_path: entry for entry in loaded}
+            self.assertEqual(len(loaded), 3)
+
+            # Muted by case-insensitive repo slug in repos.json
+            muted = by_path[muted_dir.resolve()]
+            self.assertFalse(muted.enabled)
+            self.assertFalse(muted.discovered)
+
+            # Overridden by resolved local_path even when slug differs
+            custom = by_path[custom_dir.resolve()]
+            self.assertEqual(custom.repo, "owner1/custom-alias")
+            self.assertEqual(custom.allowed_actors_override, {"custom-actor"})
+            self.assertEqual(custom.dev_model_override, "explicit-dev")
+            self.assertFalse(custom.discovered)
+
+            # Newly discovered repo merged automatically from sibling discovery.json
+            fresh = by_path[fresh_dir.resolve()]
+            self.assertEqual(fresh.repo, "owner1/fresh-app")
+            self.assertTrue(fresh.enabled)
+            self.assertTrue(fresh.discovered)
+            self.assertEqual(fresh.allowed_actors_override, {"owner1"})
+            self.assertEqual(fresh.dev_model_override, ["disc-dev"])
+            self.assertEqual(fresh.review_model_override, ["disc-rev"])
 
 
 if __name__ == "__main__":
