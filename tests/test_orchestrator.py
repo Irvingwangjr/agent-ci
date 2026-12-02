@@ -19,7 +19,7 @@ from agent_ci.config import (
     WatchedRepo,
 )
 from agent_ci.github import parse_diff_valid_lines
-from agent_ci.orchestrator import Orchestrator, format_review_submission
+from agent_ci.orchestrator import Orchestrator, format_review_submission, parse_issue_dependencies
 from agent_ci.worktree import TransientGitNetworkError
 
 
@@ -2000,6 +2000,83 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(agy.dev_calls, 2)
             self.assertEqual(res["events"][0]["action"], "issue_needs_human")
             self.assertIn((9, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+
+    def test_parse_issue_dependencies_and_gating_sequence(self):
+        self.assertEqual(
+            parse_issue_dependencies("Parent Epic: #8 | **Depends on**: #9\nCloses #8"),
+            [9],
+        )
+        self.assertEqual(
+            parse_issue_dependencies("Blocked by #1, #2 and #3\nDepends on: #2"),
+            [1, 2, 3],
+        )
+        self.assertEqual(parse_issue_dependencies("No dependencies here; mentions #42 only."), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text('{"allowed_actors":["Irvingwangjr"],"local_checks":[]}')
+            issue_9 = {
+                "number": 9,
+                "title": "Part 1/3",
+                "body": "Parent Epic: #8",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "comments": [],
+            }
+            issue_10 = {
+                "number": 10,
+                "title": "Part 2/3",
+                "body": "Parent Epic: #8 | **Depends on**: #9",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "comments": [],
+            }
+            issue_11 = {
+                "number": 11,
+                "title": "Part 3/3",
+                "body": "Parent Epic: #8 | **Depends on**: #10",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "comments": [],
+            }
+            # Even with 3 workers and newest-first order (#11, #10, #9), ONLY #9 is eligible
+            gh = FakeGitHub(issues=[issue_11, issue_10, issue_9])
+            gh.is_issue_closed = lambda _repo, n: n not in {i["number"] for i in gh.issues}
+            agy = FakeAgy(
+                dev_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={"ready": True, "pr_title": "feat", "pr_body": "body", "summary": "done"},
+                ),
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={"verdict": "approve", "summary": "ok", "blocking_issues": [], "nits": []},
+                ),
+            )
+            orch = Orchestrator(
+                gh=gh,
+                agy=agy,
+                worktrees=FakeWorktreeManager(repo_dir),
+                state_file=repo_dir / "state.json",
+                max_workers=3,
+                dry_run=True,
+            )
+            res1 = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            developed_1 = [e["issue"] for e in res1["events"] if e.get("action") == "would_develop"]
+            self.assertEqual(developed_1, [9])
+
+            # Once #9 closes, #10 automatically unblocks while #11 still waits for #10
+            gh.issues = [issue_11, issue_10]
+            res2 = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            developed_2 = [e["issue"] for e in res2["events"] if e.get("action") == "would_develop"]
+            self.assertEqual(developed_2, [10])
+
+            # If is_issue_closed returns False (e.g. API failure or open issue outside page limit), fail closed
+            gh.is_issue_closed = lambda _repo, _n: False
+            res3 = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+            developed_3 = [e["issue"] for e in res3["events"] if e.get("action") == "would_develop"]
+            self.assertEqual(developed_3, [])
 
 
 if __name__ == "__main__":
