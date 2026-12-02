@@ -210,6 +210,17 @@ class GitHubClient:
         ], retry_transient=True)
         return json.loads(out)
 
+    def is_issue_closed(self, repo: str, issue_number: int) -> bool:
+        """Return True only when the issue is confirmed CLOSED (fail-closed False on error)."""
+        try:
+            out = self.run_gh(
+                ["api", f"repos/{repo}/issues/{issue_number}", "--jq", ".state"],
+                retry_transient=True,
+            )
+            return out.strip().upper() == "CLOSED"
+        except Exception:
+            return False
+
     def list_open_prs(self, repo: str) -> List[Dict[str, Any]]:
         owner, name = repo.split("/", 1)
         all_prs: List[Dict[str, Any]] = []

@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -36,6 +37,28 @@ from .config import (
 )
 from .github import GitHubClient, parse_diff_valid_lines
 from .worktree import TransientGitNetworkError, WorktreeManager
+
+
+ISSUE_DEP_CLAUSE_RE = re.compile(
+    r"(?i)(?:\*{0,2}(?:depends\s+on|blocked\s+by)\*{0,2}\s*:?\s*)"
+    r"((?:#\d+(?:\s*(?:,|and|&|\+)\s*)?)+)"
+)
+ISSUE_NUM_RE = re.compile(r"#(\d+)")
+
+
+def parse_issue_dependencies(body: str) -> List[int]:
+    """Extract ordered, deduplicated same-repo issue numbers from `Depends on: #N` / `Blocked by: #N` clauses."""
+    if not body:
+        return []
+    deps: List[int] = []
+    seen = set()
+    for match in ISSUE_DEP_CLAUSE_RE.finditer(body):
+        for num_str in ISSUE_NUM_RE.findall(match.group(1)):
+            num = int(num_str)
+            if num not in seen:
+                seen.add(num)
+                deps.append(num)
+    return deps
 
 
 @dataclass
@@ -470,9 +493,10 @@ class Orchestrator:
                 summary["events"].append({"repo": entry.repo, "action": "poll_issues_error", "error": str(exc)})
                 continue
 
+            open_issue_numbers = {i["number"] for i in issues}
             queued_for_repo = 0
             for issue in issues:
-                if self._is_issue_eligible(entry.repo, cfg, issue, linked_issues, state):
+                if self._is_issue_eligible(entry.repo, cfg, issue, linked_issues, state, open_issue_numbers):
                     issue_tasks.append((entry, cfg, issue, linked_issues))
                     queued_for_repo += 1
                     if queued_for_repo >= self.max_workers:
@@ -531,6 +555,25 @@ class Orchestrator:
 
         return summary
 
+    def _has_unmet_dependencies(
+        self,
+        repo: str,
+        issue: Dict[str, Any],
+        open_issue_numbers: Optional[set] = None,
+    ) -> bool:
+        issue_num = issue.get("number")
+        deps = [n for n in parse_issue_dependencies(issue.get("body") or "") if n != issue_num]
+        if not deps:
+            return False
+        open_set = open_issue_numbers if open_issue_numbers is not None else set()
+        for dep in deps:
+            if dep in open_set:
+                return True
+            is_closed_fn = getattr(self.gh, "is_issue_closed", None)
+            if callable(is_closed_fn) and not is_closed_fn(repo, dep):
+                return True
+        return False
+
     def _is_issue_eligible(
         self,
         repo: str,
@@ -538,6 +581,7 @@ class Orchestrator:
         issue: Dict[str, Any],
         linked_issues: set,
         state: Dict[str, Any],
+        open_issue_numbers: Optional[set] = None,
     ) -> bool:
         author = ((issue.get("author") or {}).get("login") or "")
         if author not in cfg.allowed_actors:
@@ -549,6 +593,8 @@ class Orchestrator:
             return False
         issue_num = issue["number"]
         if issue_num in linked_issues:
+            return False
+        if self._has_unmet_dependencies(repo, issue, open_issue_numbers):
             return False
         issue_key = f"{repo}#{issue_num}"
         with self._state_lock:
