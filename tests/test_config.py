@@ -394,6 +394,18 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(fresh.dev_model_override, ["disc-dev"])
             self.assertEqual(fresh.review_model_override, ["disc-rev"])
 
+    def test_timeout_continuation_config_defaults_and_clamping(self):
+        default_cfg = RepoConfig.from_dict({})
+        self.assertEqual(default_cfg.dev_timeout_seconds, 1800)
+        self.assertEqual(default_cfg.max_timeout_continuations, 3)
+
+        disabled_cfg = RepoConfig.from_dict({"timeouts": {"dev_seconds": 2400, "max_continuations": 0}})
+        self.assertEqual(disabled_cfg.dev_timeout_seconds, 2400)
+        self.assertEqual(disabled_cfg.max_timeout_continuations, 0)
+
+        clamped_cfg = RepoConfig.from_dict({"timeouts": {"max_continuations": -5}})
+        self.assertEqual(clamped_cfg.max_timeout_continuations, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
