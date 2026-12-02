@@ -218,3 +218,19 @@ class WorktreeManager:
         u = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt_path, check=False)
         conflicted = [line.strip() for line in u.stdout.splitlines() if line.strip()]
         return False, conflicted
+
+    @staticmethod
+    def get_progress_snapshot(wt_path: Path, base_ref: str) -> str:
+        """Return a bounded read-only summary of commits and working-tree progress for timeout continuation."""
+        log_proc = run_git(["log", "--oneline", f"{base_ref}..HEAD"], cwd=wt_path, check=False)
+        status_proc = run_git(["status", "--short"], cwd=wt_path, check=False)
+        diff_proc = run_git(["diff", "--stat"], cwd=wt_path, check=False)
+        commits = (log_proc.stdout or "").strip() or "(none yet)"
+        status = (status_proc.stdout or "").strip() or "(clean working tree)"
+        diff_stat = (diff_proc.stdout or "").strip() or "(no unstaged diff)"
+        summary = (
+            f"### Existing Commits Ahead of `{base_ref}`\n```\n{commits[:1200]}\n```\n\n"
+            f"### Working Tree (`git status --short`)\n```\n{status[:1200]}\n```\n\n"
+            f"### Unstaged Diff Stat (`git diff --stat`)\n```\n{diff_stat[:1200]}\n```"
+        )
+        return summary[:4000]

@@ -99,9 +99,10 @@ class RepoConfig:
     dev_models: List[str] = field(default_factory=lambda: list(DEFAULT_DEV_MODELS))
     review_models: List[str] = field(default_factory=lambda: list(DEFAULT_REVIEW_MODELS))
     max_rounds: int = 3
-    dev_timeout_seconds: int = 1200
+    dev_timeout_seconds: int = 1800
     review_timeout_seconds: int = 480
     local_check_timeout_seconds: int = 600
+    max_timeout_continuations: int = 3
     cd_auto_pull_main: bool = False
     cd_post_pull_verify: List[str] = field(default_factory=list)
     cd_post_pull_commands: List[str] = field(default_factory=list)
@@ -153,9 +154,10 @@ class RepoConfig:
                 models.get("review"), DEFAULT_REVIEW_MODELS, field_name="models.review"
             ),
             max_rounds=int(data.get("max_rounds", 3)),
-            dev_timeout_seconds=int(timeouts.get("dev_seconds", 1200)),
+            dev_timeout_seconds=int(timeouts.get("dev_seconds", 1800)),
             review_timeout_seconds=int(timeouts.get("review_seconds", 480)),
             local_check_timeout_seconds=int(timeouts.get("local_check_seconds", 600)),
+            max_timeout_continuations=max(0, int(timeouts.get("max_continuations", 3))),
             cd_auto_pull_main=bool(cd.get("auto_pull_main", False)),
             cd_post_pull_verify=list(cd.get("post_pull_verify") or []),
             cd_post_pull_commands=list(cd.get("post_pull_commands") or []),

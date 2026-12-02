@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from .agy_runner import AgyRunner
+from .agy_runner import AgyExecutionResult, AgyRunner, is_timeout_error
 from .config import (
     DEFAULT_LOCK_FILE,
     DEFAULT_STATE_FILE,
@@ -137,9 +137,36 @@ def build_dev_issue_prompt(repo: str, issue: Dict[str, Any], cfg: RepoConfig) ->
 1. Read `AGENTS.md`, `CLAUDE.md`, `TEST_PLAN.md`, and `specs/README.md` if present.
 2. Implement the minimal, clean solution plus automated tests covering new behavior.
 3. Run the local checks above and fix any errors.
-4. Stage and commit all changes to the current git branch (`git add ... && git commit -m "..."`).
+4. Stage and commit all changes to the current git branch (`git add ... && git commit -m "..."`). For large multi-step issues, make clean incremental `git commit` checkpoints after completing each logical module/milestone so work is never lost.
 5. Do NOT run `git push` and do NOT open a PR; the orchestrator handles push & PR creation.
 6. Return your structured JSON result (`ready`, `pr_title`, `pr_body`, `summary`).
+"""
+
+
+def build_timeout_continuation_prompt(
+    original_prompt: str,
+    progress_snapshot: str,
+    continuation_num: int,
+    max_continuations: int,
+    timeout_seconds: int,
+) -> str:
+    return f"""CONTINUATION TURN ({continuation_num}/{max_continuations}) — Resume In-Progress Work
+
+Your previous turn reached the {timeout_seconds}s turn timeout while work was still in progress.
+**ALL files, edits, and commits from prior turns are preserved in this git worktree.**
+
+## Preserved Worktree Progress
+{progress_snapshot}
+
+## Continuation Instructions
+1. Do NOT redo or revert already-completed work; inspect the existing commits and modified files first.
+2. Finish ONLY the remaining uncompleted items from the original specification below.
+3. Make clean incremental `git commit` checkpoints after each completed logical unit so progress is preserved.
+4. Run all required local checks, ensure all changes are committed, do NOT run `git push`, and return the required structured JSON.
+
+---
+## Original Task Specification
+{original_prompt}
 """
 
 
@@ -352,6 +379,42 @@ class Orchestrator:
     def _save_state_locked(self, state: Dict[str, Any]) -> None:
         with self._state_lock:
             save_json(self.state_file, state)
+
+    def _run_dev_with_continuations(
+        self,
+        prompt: str,
+        wt: Path,
+        cfg: RepoConfig,
+        base_ref: str,
+    ) -> AgyExecutionResult:
+        """Run ci-dev in `wt`, automatically continuing in the same worktree on turn timeout."""
+        current_prompt = prompt
+        max_cont = max(0, int(cfg.max_timeout_continuations))
+        res = self.agy.run_dev(
+            prompt=current_prompt,
+            cwd=wt,
+            model=cfg.dev_models,
+            timeout_seconds=cfg.dev_timeout_seconds,
+        )
+        for cont in range(1, max_cont + 1):
+            if res.ok or not is_timeout_error(res):
+                return res
+            snapshot_fn = getattr(self.worktrees, "get_progress_snapshot", None)
+            snapshot = snapshot_fn(wt, base_ref) if callable(snapshot_fn) else "(progress snapshot unavailable)"
+            current_prompt = build_timeout_continuation_prompt(
+                original_prompt=prompt,
+                progress_snapshot=snapshot,
+                continuation_num=cont,
+                max_continuations=max_cont,
+                timeout_seconds=cfg.dev_timeout_seconds,
+            )
+            res = self.agy.run_dev(
+                prompt=current_prompt,
+                cwd=wt,
+                model=cfg.dev_models,
+                timeout_seconds=cfg.dev_timeout_seconds,
+            )
+        return res
 
     def run_once(self, watched_repos: List[WatchedRepo], repo_filter: Optional[str] = None) -> Dict[str, Any]:
         state = load_json(self.state_file, {})
@@ -1120,11 +1183,11 @@ class Orchestrator:
         try:
             with self.worktrees.checkout_existing_branch(entry.local_path, repo, head_branch) as wt:
                 before_sha = self.worktrees.get_head_sha(wt)
-                res = self.agy.run_dev(
+                res = self._run_dev_with_continuations(
                     prompt=prompt,
-                    cwd=wt,
-                    model=cfg.dev_models,
-                    timeout_seconds=cfg.dev_timeout_seconds,
+                    wt=wt,
+                    cfg=cfg,
+                    base_ref=before_sha,
                 )
                 if not res.ok or not res.structured_output.get("ready"):
                     reason = res.structured_output.get("needs_human_reason") or res.error or "Dev agent marked not ready"
@@ -1269,11 +1332,11 @@ class Orchestrator:
             with self.worktrees.checkout_new_branch(
                 entry.local_path, repo, branch_name, base_branch=cfg.default_branch
             ) as wt:
-                res = self.agy.run_dev(
+                res = self._run_dev_with_continuations(
                     prompt=prompt,
-                    cwd=wt,
-                    model=cfg.dev_models,
-                    timeout_seconds=cfg.dev_timeout_seconds,
+                    wt=wt,
+                    cfg=cfg,
+                    base_ref=f"origin/{cfg.default_branch}",
                 )
                 first_output = dict(res.structured_output or {})
                 if not res.ok or not first_output.get("ready"):

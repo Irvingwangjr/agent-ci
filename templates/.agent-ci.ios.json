@@ -25,8 +25,9 @@
   },
   "max_rounds": 3,
   "timeouts": {
-    "dev_seconds": 1500,
+    "dev_seconds": 2400,
     "review_seconds": 480,
-    "local_check_seconds": 900
+    "local_check_seconds": 900,
+    "max_continuations": 3
   }
 }

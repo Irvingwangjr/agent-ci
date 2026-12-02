@@ -10,6 +10,7 @@ from agent_ci.agy_runner import (
     _extract_json_envelope,
     _extract_json_object_from_text,
     is_quota_or_capacity_error,
+    is_timeout_error,
 )
 
 
@@ -339,6 +340,29 @@ class TestAgyRunner(unittest.TestCase):
         for case in negative_cases:
             with self.subTest(case=case):
                 self.assertFalse(is_quota_or_capacity_error(case))
+
+    def test_is_timeout_error_classification(self):
+        positives = [
+            AgyExecutionResult(
+                ok=False,
+                status="ERROR",
+                error="print timeout after 20m0s with the turn still in progress; the response is partial",
+            ),
+            AgyExecutionResult(ok=False, status="TIMEOUT", error="agy timed out after 1200s"),
+            AgyExecutionResult(ok=False, status="ERROR", stderr="request timed out waiting for tool"),
+        ]
+        for case in positives:
+            with self.subTest(positive=case):
+                self.assertTrue(is_timeout_error(case))
+
+        negatives = [
+            AgyExecutionResult(ok=True, status="SUCCESS", error="print timeout after 20m0s"),
+            AgyExecutionResult(ok=False, status="ERROR", error="quota exceeded; print timeout after 20m0s"),
+            AgyExecutionResult(ok=False, status="ERROR", error="syntax error in app.py"),
+        ]
+        for case in negatives:
+            with self.subTest(negative=case):
+                self.assertFalse(is_timeout_error(case))
 
 
 if __name__ == "__main__":

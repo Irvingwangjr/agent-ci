@@ -1904,6 +1904,103 @@ class TestOrchestrator(unittest.TestCase):
             self.assertEqual(gh.statuses, [])
             self.assertEqual(gh.merged_prs, [])
 
+    def test_issue_timeout_continues_in_same_worktree_and_opens_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":[],"timeouts":{"dev_seconds":1200,"max_continuations":2}}'
+            )
+            issue = {
+                "number": 8,
+                "title": "Large v1.2 feature",
+                "body": "14 checklist items",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_AUTO_MERGE}],
+                "comments": [],
+            }
+            gh = FakeGitHub(issues=[issue])
+            wt = FakeWorktreeManager(repo_dir, head_sha="deadbeef01")
+            wt.get_progress_snapshot = lambda _wt, _base: "M SwimEngine.swift\ncommit 1111111 feat: data layer"
+            checkout_count = 0
+            orig_checkout = wt.checkout_new_branch
+
+            @contextlib.contextmanager
+            def counting_checkout(*args, **kwargs):
+                nonlocal checkout_count
+                checkout_count += 1
+                with orig_checkout(*args, **kwargs) as path:
+                    yield path
+
+            wt.checkout_new_branch = counting_checkout
+            agy = FakeAgy(
+                dev_results=[
+                    AgyExecutionResult(
+                        ok=False,
+                        status="ERROR",
+                        error="print timeout after 20m0s with the turn still in progress; the response is partial",
+                    ),
+                    AgyExecutionResult(
+                        ok=True,
+                        status="SUCCESS",
+                        structured_output={
+                            "ready": True,
+                            "pr_title": "feat(v1.2): complete swim review and plan",
+                            "pr_body": "Completed in 2 turns",
+                            "summary": "Finished remaining items",
+                        },
+                    ),
+                ],
+                review_result=AgyExecutionResult(
+                    ok=True,
+                    status="SUCCESS",
+                    structured_output={
+                        "verdict": "approve",
+                        "summary": "Looks good",
+                        "blocking_issues": [],
+                        "nits": [],
+                    },
+                ),
+            )
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(checkout_count, 1)
+            self.assertEqual(agy.dev_calls, 2)
+            self.assertIn("CONTINUATION TURN (1/2)", agy.dev_prompts[1])
+            self.assertIn("SwimEngine.swift", agy.dev_prompts[1])
+            self.assertEqual(len(gh.created_prs), 1)
+            self.assertEqual(res["events"][0]["action"], "opened_pr")
+            self.assertNotIn((8, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+
+    def test_issue_timeout_exhausting_continuations_escalates_needs_human(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".agent-ci.json").write_text(
+                '{"allowed_actors":["Irvingwangjr"],"local_checks":[],"timeouts":{"dev_seconds":1200,"max_continuations":1}}'
+            )
+            issue = {
+                "number": 9,
+                "title": "Huge issue",
+                "body": "Too big",
+                "author": {"login": "Irvingwangjr"},
+                "labels": [{"name": LABEL_READY}],
+                "comments": [],
+            }
+            gh = FakeGitHub(issues=[issue])
+            wt = FakeWorktreeManager(repo_dir, head_sha="deadbeef02")
+            timeout_res = AgyExecutionResult(
+                ok=False,
+                status="ERROR",
+                error="print timeout after 20m0s with the turn still in progress; the response is partial",
+            )
+            agy = FakeAgy(dev_results=[timeout_res, timeout_res])
+            orch = Orchestrator(gh=gh, agy=agy, worktrees=wt, state_file=repo_dir / "state.json")
+            res = orch.run_once([WatchedRepo("Irvingwangjr/demo", repo_dir)])
+
+            self.assertEqual(agy.dev_calls, 2)
+            self.assertEqual(res["events"][0]["action"], "issue_needs_human")
+            self.assertIn((9, LABEL_NEEDS_HUMAN), gh.issue_labels_added)
+
 
 if __name__ == "__main__":
     unittest.main()

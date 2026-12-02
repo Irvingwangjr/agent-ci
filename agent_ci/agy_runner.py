@@ -27,6 +27,10 @@ QUOTA_CAPACITY_ERROR_RE = re.compile(
     r")"
 )
 
+TIMEOUT_ERROR_RE = re.compile(
+    r"(?i)(?:\bprint\s+timeout\s+after\b|\btimed\s+out\b)"
+)
+
 
 @dataclass
 class AgyExecutionResult:
@@ -57,6 +61,16 @@ def is_quota_or_capacity_error(result: AgyExecutionResult) -> bool:
         fields.append(result.raw_response)
     combined = "\n".join(f for f in fields if f)
     return bool(QUOTA_CAPACITY_ERROR_RE.search(combined))
+
+
+def is_timeout_error(result: AgyExecutionResult) -> bool:
+    """Return True when a failed AgyExecutionResult hit a turn/print timeout (excluding quota errors)."""
+    if result.ok or is_quota_or_capacity_error(result):
+        return False
+    if result.status.upper() == "TIMEOUT":
+        return True
+    combined = "\n".join(f for f in (result.error, result.stderr) if f)
+    return bool(TIMEOUT_ERROR_RE.search(combined))
 
 
 def resolve_agy_binary(explicit: Optional[str] = None) -> str:
